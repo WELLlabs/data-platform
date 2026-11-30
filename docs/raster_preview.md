@@ -39,11 +39,29 @@ The downloaded file is never changed. A file name or format label containing
   250K exports, which are really EPSG:7755, India NSF LCC).
 * Labelled in metres, coordinates in degrees: EPSG:4326 is assumed.
 * No CRS, coordinates in metres.
+* Labelled with a projection the coordinates cannot be converted from.
 
-For the metre cases each projection in `RASTER_CRS_CANDIDATES` is tried. A
-guess is used only when **exactly one** candidate places the data inside
-`RASTER_EXPECTED_REGION`. A UTM file without a zone fits several zones, so it
-is reported as unplaceable instead of being drawn in the wrong place.
+For the metre cases each projection in `RASTER_CRS_CANDIDATES` is tried, so
+every raster with a geotransform is placed on the map:
 
-Previews made before this check (`converted_files.georef_status` is NULL)
-are checked again the next time they are opened.
+1. A candidate that places the data inside `RASTER_EXPECTED_REGION`. When
+   several do (a UTM file without a zone fits every zone over India), the
+   first in the list wins, so **the order of the list is the priority**.
+   UTM 43N and 44N come first because they cover Karnataka and Maharashtra.
+2. Otherwise a candidate that places the data inside that projection's own
+   area of use, anywhere in the world (for example Web Mercator metres over
+   Europe).
+
+Every guess is stored as `assumed`, and the viewer shows a note naming the
+projection used, and the alternatives when several fit. A CRS that converts
+the coordinates cleanly is always used as is.
+
+Only a raster with no geotransform and no ground control points, or with
+coordinates no candidate can convert, is `unplaceable`. The viewer then
+shows it as a flat image from TiTiler's `/preview` endpoint, without a map.
+
+Previews made before this check (`converted_files.georef_status` is NULL),
+and previews marked `unplaceable`, are checked again from the TIFF header the
+next time they are opened. An `unplaceable` preview is redone only when the
+current rules would place it, so a file with no location is not converted on
+every view.

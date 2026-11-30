@@ -122,8 +122,9 @@ def test_unreadable_raster_raises_a_conversion_error(world):
 
 def test_fix_that_does_not_verify_is_not_published(world):
     calls, docs = world
-    docs["remote"] = doc(gt=LULC_GT, size=(62271, 63818))
-    docs["out"] = doc(gt=LULC_GT, size=(62271, 63818))  # still labelled 4326
+    # No CRS, so a candidate may be written; the output is still the old label.
+    docs["remote"] = doc(gt=LULC_GT, size=(62271, 63818), wkt=None)
+    docs["out"] = doc(gt=LULC_GT, size=(62271, 63818))
     native, row = records()
     cpu._convert_raster(Session(), row, native, "b")
     assert calls["upload"] == []

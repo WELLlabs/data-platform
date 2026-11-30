@@ -29,7 +29,7 @@ from services.spreadsheet_header import (
     infer_column_type,
     unique_headers,
 )
-from services.raster_georef import GEOREF_OK
+from services.raster_georef import GEOREF_OK, GEOREF_UNPLACEABLE
 from services.upload import UploadService
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -390,8 +390,20 @@ class VisualizationService:
         NULL) are checked again from their header, which costs a few ranged
         reads, not a conversion. A sound one is marked and reused; only one
         whose location is wrong is retired so it can be fixed.
+
+        A record marked unplaceable is checked again the same way, because
+        the placement rules can improve after it was made. It is retired only
+        when its header now gives a placement, so a file that truly has no
+        location is not converted again on every view.
         """
-        if plan.viewer != "raster_map" or row.georef_status is not None:
+        if plan.viewer != "raster_map":
+            return True
+        if row.georef_status == GEOREF_UNPLACEABLE:
+            if await self._placeable_now(row.bucket or settings.S3_BUCKET, row.file_key):
+                await self._supersede(row, file_record)
+                return False
+            return True
+        if row.georef_status is not None:
             return True
         if await self._sound_cog_at(row.bucket or settings.S3_BUCKET, row.file_key):
             row.georef_status = GEOREF_OK
@@ -437,6 +449,44 @@ class VisualizationService:
             parse_region(settings.RASTER_EXPECTED_REGION),
         )
         return decision.status == GEOREF_OK
+
+    async def _placeable_now(self, bucket: str, key: str) -> bool:
+        """True when the current rules would place a raster marked unplaceable.
+
+        Reads the TIFF header only. A user-defined CRS needs GDAL to read, so
+        it is left to the worker's earlier verdict rather than re-run.
+        """
+        if not key:
+            return False
+        from services import cog_check
+        from services.raster_georef import (
+            RasterGeoref,
+            assess,
+            parse_candidates,
+            parse_region,
+        )
+        from services.upload import get_s3_client
+
+        try:
+            found = await asyncio.to_thread(
+                cog_check.inspect_s3_tiff, get_s3_client(), bucket, key
+            )
+        except Exception:
+            self.logger.warning("Could not re-check raster header %s", key)
+            return False
+        if found.geotransform is None or found.custom_crs:
+            return False
+        decision = assess(
+            RasterGeoref(
+                found.width,
+                found.height,
+                found.geotransform,
+                f"EPSG:{found.epsg}" if found.epsg else None,
+            ),
+            parse_candidates(settings.RASTER_CRS_CANDIDATES),
+            parse_region(settings.RASTER_EXPECTED_REGION),
+        )
+        return decision.status != GEOREF_UNPLACEABLE
 
     async def _supersede(self, converted: ConvertedFile, file_record: File) -> None:
         """Retire a derivative so the file is processed again."""

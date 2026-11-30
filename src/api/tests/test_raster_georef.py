@@ -12,7 +12,7 @@ from services.raster_georef import (
 )
 
 CANDIDATES = parse_candidates(
-    "EPSG:7755,EPSG:3857,EPSG:32642,EPSG:32643,EPSG:32644,EPSG:32645,EPSG:32646,EPSG:32647"
+    "EPSG:7755,EPSG:3857,EPSG:32643,EPSG:32644,EPSG:32642,EPSG:32645,EPSG:32646,EPSG:32647"
 )
 SOUTH_ASIA = parse_region("60,-5,105,40")
 
@@ -53,11 +53,13 @@ def test_missing_crs_with_degree_coordinates_assumes_wgs84():
     assert d.status == GEOREF_ASSUMED and d.assign_crs == "EPSG:4326"
 
 
-def test_missing_crs_with_utm_coordinates_is_ambiguous():
-    # Every UTM zone over India fits, so no zone is guessed.
+def test_missing_crs_with_utm_coordinates_uses_the_first_fitting_zone():
+    # Every UTM zone over India fits; the candidate order decides (43N first).
     d = run(600, 600, (600000, 30, 0, 1450000, 0, -30), None)
-    assert d.status == GEOREF_UNPLACEABLE
-    assert "Several projections fit" in d.note
+    assert d.status == GEOREF_ASSUMED and d.assign_crs == "EPSG:32643"
+    west, south, east, north = d.wgs84_bounds
+    assert 75 < west < 77 and 12 < south < 14
+    assert "EPSG:32644" in d.note and "shifted" in d.note
 
 
 def test_projected_label_with_degree_coordinates_assumes_wgs84():
@@ -65,11 +67,20 @@ def test_projected_label_with_degree_coordinates_assumes_wgs84():
     assert d.status == GEOREF_ASSUMED and d.assign_crs == "EPSG:4326"
 
 
-def test_metres_outside_the_region_are_not_guessed():
-    # Web Mercator metres over Europe: no candidate lands in South Asia.
+def test_metres_outside_the_region_are_placed_where_a_projection_allows():
+    # Web Mercator metres over Europe, labelled as degrees. No candidate lands
+    # in South Asia, but Web Mercator places it inside its own area of use.
     d = run(1000, 1000, (1000000, 10, 0, 6500000, 0, -10), "EPSG:4326")
-    assert d.status == GEOREF_UNPLACEABLE
-    assert "None of the common projections" in d.note
+    assert d.status == GEOREF_ASSUMED and d.assign_crs == "EPSG:3857"
+    west, south, east, north = d.wgs84_bounds
+    assert 8 < west < 10 and 49 < south < 51
+    assert "outside the region" in d.note
+
+
+def test_coordinates_no_projection_can_place_stay_unplaceable():
+    d = run(100, 100, (5e9, 1000, 0, 5e9, 0, -1000), "EPSG:4326")
+    assert d.status == GEOREF_UNPLACEABLE and d.assign_crs is None
+    assert "image without a map" in d.note
 
 
 def test_gcps_only_are_warped():

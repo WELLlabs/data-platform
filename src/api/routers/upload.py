@@ -38,6 +38,22 @@ from schemas.file import (
     MultipartSessionRequest,
 )
 from redis.asyncio import Redis
+
+
+# Display name and File attribute for each field edit_file can change.
+_FILE_AUDIT_FIELDS: tuple[tuple[str, str], ...] = (
+    ("title", "file_title"),
+    ("description", "file_description"),
+    ("provenance", "provenance"),
+    ("source", "source"),
+    ("citation", "cite_as"),
+    ("ground-truthed", "groundtruthed"),
+    ("licence", "permissions"),
+    ("duration", "duration"),
+    ("temporal coverage from", "temporal_from"),
+    ("temporal coverage to", "temporal_to"),
+    ("geography", "geography"),
+)
 from services.auth import AuthService, RedisStrategy, get_auth_service, get_upload_jobs_redis
 from services.dataset import DatasetService, get_dataset_service
 from services.upload import (
@@ -1366,6 +1382,7 @@ class UploadController:
                     detail="You do not have permission to edit this file.",
                 )
 
+            before = {f: getattr(file_record, a) for f, a in _FILE_AUDIT_FIELDS}
             sanitized_title = sanitize_input(file_title)
             if not sanitized_title or not sanitized_title.strip():
                 raise HTTPException(

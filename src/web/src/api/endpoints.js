@@ -34,6 +34,7 @@ export const create_upload_job_endpoint = "/api/create_upload_job";
 export const complete_upload_job_endpoint = "/api/complete_upload_job";
 export const create_dataset_endpoint = "/api/create_dataset";
 export const dataset_info_endpoint = "/api/dataset_info";
+export const dataset_activity_endpoint = "/api/dataset_activity";
 export const user_datasets_endpoint = "/api/user_datasets";
 export const user_dataset_counts_endpoint = "/api/user_dataset_counts";
 export const datasets_endpoint = "/api/datasets";

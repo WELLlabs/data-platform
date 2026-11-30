@@ -90,7 +90,7 @@ The template file is `env.template` (not `.env.template`). Edit `.env` before th
 | `ALLOWED_EMAIL_DOMAIN` | Restricts signup to one or more domains (comma-separated) |
 | Cache TTLs | See `env.template` (`SEARCH_CACHE_AGE_SECONDS`, dataset/homepage caches, etc.) |
 | `TITILER_BASE_URL` | Browser-reachable TiTiler origin. Compose publishes TiTiler on port 8001 and Nginx/CRA proxy it at `/titiler`. Use `/titiler` so raster maps work from the UI. |
-| `RASTER_CRS_CANDIDATES` | Projections tried, in order, when a raster's CRS is missing or mislabelled (for example labelled EPSG:4326 with coordinates in metres). A guess is used only when exactly one candidate places the data inside `RASTER_EXPECTED_REGION`; otherwise the preview says the file cannot be placed. The downloaded file is never changed. |
+| `RASTER_CRS_CANDIDATES` | Projections tried, in order, when a raster's CRS is missing or mislabelled (for example labelled EPSG:4326 with coordinates in metres). A candidate that places the data inside `RASTER_EXPECTED_REGION` is preferred; when several do, the first in the list wins, so the order is the priority. Failing that, a candidate that places the data inside its own area of use is used. The preview notes which projection was assumed. The downloaded file is never changed. |
 | `RASTER_EXPECTED_REGION` | `west,south,east,north` in degrees. Default `60,-5,105,40` covers South Asia. |
 
 Never commit `.env`.

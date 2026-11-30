@@ -152,12 +152,15 @@ class Settings(BaseSettings):
     AUTO_REMOVE_CONVERTED_FILES: bool = False
     CONVERTED_FILES_EXPIRY_TIME_DAYS: int = 30
     TITILER_BASE_URL: str = ""
-    # Rasters whose CRS is missing or mislabelled are placed with one of these
-    # projections, but only when exactly one of them puts the data inside
-    # RASTER_EXPECTED_REGION (west,south,east,north in degrees). EPSG:7755 is
-    # the India NSF LCC used by NRSC/Bhuvan products.
+    # Used when a raster's coordinate reference system is missing or does
+    # not fit its coordinates. A candidate that puts the coordinates inside
+    # RASTER_EXPECTED_REGION (west,south,east,north in degrees) is preferred;
+    # when several do, the first in this list wins, so the order is the
+    # priority. EPSG:7755 is the India NSF LCC used by NRSC/Bhuvan. UTM 43N
+    # and 44N cover Karnataka and Maharashtra, so they come before the
+    # other zones.
     RASTER_CRS_CANDIDATES: str = (
-        "EPSG:7755,EPSG:3857,EPSG:32642,EPSG:32643,EPSG:32644,"
+        "EPSG:7755,EPSG:3857,EPSG:32643,EPSG:32644,EPSG:32642,"
         "EPSG:32645,EPSG:32646,EPSG:32647"
     )
     RASTER_EXPECTED_REGION: str = "60,-5,105,40"

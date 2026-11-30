@@ -253,6 +253,13 @@ async def complete_upload_job(
                     redis_jobs, f"job:{jid}:event:dataset", ev, ttl
                 )
                 await session.commit()
+                record_audit_event(
+                    "dataset.created",
+                    dataset_id=ds_id,
+                    target_type="dataset",
+                    target_id=ds_id,
+                    target_name=str(ev["title"]),
+                )
                 dataset_ids_to_invalidate.add(ds_id)
                 record_audit_event(
                     "dataset.created",
@@ -373,6 +380,13 @@ async def complete_upload_job(
             ev["error"] = None
             await _set_json(redis_jobs, f"job:{jid}:event:{eid}", ev, ttl)
             await session.commit()
+            record_audit_event(
+                "file.added",
+                dataset_id=ds_uuid,
+                target_type="file",
+                target_id=fid,
+                target_name=str(ev["file_title"]),
+            )
             dataset_ids_to_invalidate.add(ds_uuid)
             record_audit_event(
                 "file.added",

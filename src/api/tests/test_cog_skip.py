@@ -194,3 +194,34 @@ def test_failed_conversion_is_reported_to_the_polling_preview(service):
     service.rows = [record(native, "", georef=None, status="removed")]
     body = asyncio.run(service.conversion_status(native))
     assert body["status"] == "removed" and "error" in body
+
+
+def test_unplaceable_record_is_redone_when_the_rules_now_place_it(service, monkeypatch):
+    # Marked unplaceable under an earlier rule; the header now gives a location.
+    native = geotiff()
+    old = record(native, native.file_key, georef="unplaceable")
+    service.rows = [old]
+    serve_fixture(monkeypatch, "cog_lcc_labelled_wgs84.tif")
+    body = asyncio.run(service.access_file(native, None))
+    assert old.status == "removed"
+    assert len(service.enqueued) == 1 and body["status"] == STATUS_PROCESSING
+
+
+def test_raster_with_no_location_is_not_reconverted_on_every_view(service, monkeypatch):
+    native = geotiff()
+    old = record(native, native.file_key, georef="unplaceable")
+    service.rows = [old]
+    monkeypatch.setattr(cog_check, "inspect_s3_tiff", lambda *a: cog_check.TiffInspection(is_cog=True))
+    body = asyncio.run(service.access_file(native, None))
+    assert old.status == STATUS_AVAILABLE and service.enqueued == []
+    assert body["georef_status"] == "unplaceable"
+
+
+def test_assumed_record_is_kept(service, monkeypatch):
+    native = geotiff()
+    copy = record(native, f"converted/{native.file_id}/x.tif", georef="assumed")
+    service.rows = [copy]
+    no_s3(monkeypatch)
+    body = asyncio.run(service.access_file(native, None))
+    assert copy.status == STATUS_AVAILABLE and service.enqueued == []
+    assert body["georef_status"] == "assumed"

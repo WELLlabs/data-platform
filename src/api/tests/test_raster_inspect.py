@@ -78,8 +78,10 @@ def test_gcp_file_is_warped():
 
 
 def test_verified_derivative_keeps_the_assumption_note():
-    expected = plan(doc(gt=LULC_GT, size=(62271, 63818))).decision
-    fixed = doc(gt=LULC_GT, size=(62271, 63818), wkt="EPSG:7755")
+    # No CRS in the file: one candidate may still be assumed.
+    expected = plan(doc(gt=LULC_GT, size=(62271, 63818), wkt=None)).decision
+    assert expected.status == GEOREF_ASSUMED
+    fixed = doc(gt=LULC_GT, size=(62271, 63818), wkt=expected.assign_crs)
     out = verify_output(fixed, expected, CANDIDATES, SOUTH_ASIA)
     assert out.status == GEOREF_ASSUMED and out.note == expected.note
 

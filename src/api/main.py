@@ -7,6 +7,7 @@ from core.config import host_name_from_env, settings
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from middleware.audit import PortalAuditMiddleware, audit_db_url, build_audit_config
 from middleware.security import RequestLoggingMiddleware, SecurityHeadersMiddleware
 from routers.auth import router as auth_router
 from routers.dataset import router as dataset_router
@@ -64,6 +65,7 @@ def create_app() -> FastAPI:
     # Security middleware (order matters - first added is outermost)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(RequestLoggingMiddleware)
+    app.add_middleware(PortalAuditMiddleware, config=build_audit_config())
 
     # Trusted host middleware for security
     app.add_middleware(
@@ -94,6 +96,21 @@ def create_app() -> FastAPI:
 
         await ensure_collection()
         await ensure_tags_collection()
+
+    @app.on_event("startup")
+    async def _ensure_audit_schema() -> None:
+        from fastapi_audit import create_tables
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        from middleware.audit import ensure_audit_schema
+
+        engine = create_async_engine(audit_db_url(), pool_pre_ping=True)
+        try:
+            await create_tables(engine)
+            async with engine.begin() as conn:
+                await ensure_audit_schema(conn)
+        finally:
+            await engine.dispose()
 
     # Health route
     @app.get("/health")

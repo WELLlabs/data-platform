@@ -49,6 +49,7 @@ export const delete_dataset_endpoint = "/api/delete_dataset";
 export const delete_file_endpoint = "/api/delete_file";
 export const edit_dataset_endpoint = "/api/edit_dataset";
 export const dataset_owners_endpoint = "/api/dataset_owners";
+export const dataset_activity_endpoint = "/api/dataset_activity";
 export const auth_apikey_endpoint = "/api/auth/apikey";
 export const login_options_endpoint = "/api/auth/login-options";
 export const complete_profile_endpoint = "/api/auth/complete-profile";

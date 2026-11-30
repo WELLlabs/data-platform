@@ -16,6 +16,7 @@ from core.availability import (
     effective_viewer,
     parse_availability,
 )
+from core.audit_events import record_audit_event
 from core.config import settings
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, status
 from fastapi.encoders import jsonable_encoder
@@ -31,6 +32,7 @@ from schemas.user import DatasetOwnerCreate
 from utils.security import mask_apikey, optional_api_key
 from services.auth import AuthService, RedisStrategy, get_auth_service, get_redis, get_upload_jobs_redis
 from services.dataset import DatasetService, get_dataset_service
+from services.dataset_activity import get_dataset_activity
 from services.organization import OrganizationService, get_organization_service
 from services.upload import UploadService, get_upload_service
 from services.user import UserService, get_user_service
@@ -115,7 +117,8 @@ async def _compute_privileges(
 ) -> Dict[str, bool]:
     """
     Compute privileges for dataset_info response.
-    Returns dict with keys: edit, delete_dataset, delete_file, add_file, approval, manage_owners.
+    Returns dict with keys: edit, delete_dataset, delete_file, add_file, approval,
+    manage_owners, view_activity.
     """
     default_privileges = {
         "edit": False,
@@ -124,6 +127,7 @@ async def _compute_privileges(
         "add_file": False,
         "approval": False,
         "manage_owners": False,
+        "view_activity": False,
     }
     if current_user is None and not (apikey and apikey.strip()):
         return default_privileges
@@ -189,6 +193,9 @@ async def _compute_privileges(
         "delete_file": has_perm and files_count > 1,
         "approval": has_approval,
         "manage_owners": manage_owners,
+        # Owners, organisation admins and superusers: the same people who
+        # can manage owners. The log shows who viewed and changed what.
+        "view_activity": manage_owners,
     }
 
 
@@ -874,6 +881,7 @@ class DatasetController:
                 )
 
             creator_id = dataset_record.creator
+            deleted_title = dataset_record.dataset_title
 
             # 3. Get all files for dataset
             files_result = await self.dataset_service.session.execute(
@@ -982,6 +990,13 @@ class DatasetController:
                         "Decrement matched 0 rows for creator_id=%s", creator_id
                     )
             await self.dataset_service.session.commit()
+            record_audit_event(
+                "dataset.deleted",
+                dataset_id=dataset_id,
+                target_type="dataset",
+                target_id=dataset_id,
+                target_name=deleted_title,
+            )
 
             await _invalidate_dataset_cache(dataset_id, self.redis, self.logger)
             self.logger.info("Dataset deleted successfully: dataset_id=%s", dataset_id)
@@ -1356,6 +1371,51 @@ async def dataset_info(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Error processing dataset info request",
+        )
+
+
+@router.get("/dataset_activity")
+async def dataset_activity(
+    dataset_id: UUID = Query(..., description="Dataset ID (UUID)"),
+    limit: int = Query(25, ge=1, le=100, description="Rows per page"),
+    offset: int = Query(0, ge=0, description="Rows to skip"),
+    kind: str = Query(
+        "all",
+        pattern="^(all|edits|owners|downloads)$",
+        description="Filter: all, edits, owners or downloads",
+    ),
+    user: User = Depends(get_current_active_user),
+    controller: DatasetController = Depends(get_dataset_controller),
+):
+    """
+    Activity log for a dataset: who did what, when, and to which item.
+
+    Visible to dataset owners, organisation admins and superusers.
+    Reads events stored in the audit_logs table by the audit middleware.
+    """
+    service = controller.dataset_service
+    result = await service.session.execute(
+        select(Dataset).where(Dataset.dataset_id == dataset_id)
+    )
+    dataset = result.scalar_one_or_none()
+    if dataset is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found"
+        )
+    if not await service._can_manage_owners(user, dataset):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to view this dataset's activity.",
+        )
+    try:
+        return await get_dataset_activity(
+            service.session, dataset_id, limit, offset, kind
+        )
+    except Exception as e:
+        logger.exception("Error reading activity for dataset_id=%s: %s", dataset_id, e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Error loading dataset activity",
         )
 
 

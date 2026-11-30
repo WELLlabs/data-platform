@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from uuid import UUID, uuid4
 
+from core.audit_events import record_audit_event
 from core.availability import parse_availability
 from core.config import settings
 from fastapi import HTTPException, status
@@ -253,6 +254,13 @@ async def complete_upload_job(
                 )
                 await session.commit()
                 dataset_ids_to_invalidate.add(ds_id)
+                record_audit_event(
+                    "dataset.created",
+                    dataset_id=ds_id,
+                    target_type="dataset",
+                    target_id=ds_id,
+                    target_name=str(ev["title"]),
+                )
                 if not appr:
                     q = await session.execute(
                         select(User).where(
@@ -366,6 +374,13 @@ async def complete_upload_job(
             await _set_json(redis_jobs, f"job:{jid}:event:{eid}", ev, ttl)
             await session.commit()
             dataset_ids_to_invalidate.add(ds_uuid)
+            record_audit_event(
+                "file.added",
+                dataset_id=ds_uuid,
+                target_type="file",
+                target_id=fid,
+                target_name=str(ev["file_title"]),
+            )
         except HTTPException:
             await session.rollback()
             raise

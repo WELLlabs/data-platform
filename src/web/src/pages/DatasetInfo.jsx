@@ -4,9 +4,7 @@ import { useAuth } from "../contexts/AuthContext";
 import Ic from "../components/wd/Icons";
 import Contour from "../components/wd/Contour";
 import TagMultiSelect from "../components/wd/TagMultiSelect";
-import { useToast } from "../components/wd/Toast";
-import { useBranding } from "../branding";
-import { dsLink } from "../components/wd/DatasetItems";
+import DatasetActivityLog from "../components/DatasetActivityLog";
 import {
   approve_dataset_endpoint,
   dataset_info_endpoint,
@@ -148,8 +146,6 @@ function DatasetInfo() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { user } = useAuth();
-  const toast = useToast();
-  const { productName } = useBranding();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [dataset, setDataset] = useState(null);
@@ -161,7 +157,10 @@ function DatasetInfo() {
     add_file: false,
     approval: false,
     manage_owners: false,
+    view_activity: false,
   });
+  // Bumped after each reload of the dataset so the activity log re-reads.
+  const [activityRefreshKey, setActivityRefreshKey] = useState(0);
   const [showOwnersModal, setShowOwnersModal] = useState(false);
   const [ownerMembers, setOwnerMembers] = useState([]);
   const [ownerOrgs, setOwnerOrgs] = useState([]);
@@ -186,7 +185,6 @@ function DatasetInfo() {
   // Presentational-only UI state (accordions, read-more, copy feedback)
   const [openFiles, setOpenFiles] = useState({});
   const [aboutOpen, setAboutOpen] = useState(false);
-  const [citeCopied, setCiteCopied] = useState(false);
 
   // Dataset edit modal state
   const [datasetEdit, dispatchDatasetEdit] = useReducer(
@@ -271,8 +269,10 @@ function DatasetInfo() {
           add_file: false,
           approval: false,
           manage_owners: false,
+          view_activity: false,
         }
       );
+      setActivityRefreshKey((k) => k + 1);
     } catch (err) {
       console.error("Error fetching dataset info:", err);
       setError(err.message || "Error loading dataset information");
@@ -1220,42 +1220,12 @@ function DatasetInfo() {
   const availabilityText = availabilityLabel(dataset.availability);
   const isPublic = parseAvailability(dataset.availability) === AVAILABILITY_PUBLIC;
   const geoVal = files.map((f) => f.geography).find(Boolean) || "";
-  const licenseVal = files.map((f) => f.permissions).find(Boolean) || "";
   const timeVal = formatDateShort(dataset.modified_at || dataset.created_at);
   const timeValCreated = formatDateShort(dataset.created_at);
   const description = normalizeText(dataset.dataset_description);
   const isLongDesc = description.length > DESC_PREVIEW_CHARS;
   const tagsList =
     dataset.tags && Array.isArray(dataset.tags) ? dataset.tags : [];
-
-  const citeText =
-    files.map((f) => f.cite_as).find(Boolean) ||
-    `${orgName || "Unknown source"} (${
-      dataset.created_at ? new Date(dataset.created_at).getFullYear() : new Date().getFullYear()
-    }). ${dataset.dataset_title || "Untitled dataset"} [Dataset]. ${productName}.${
-      licenseVal ? " " + licenseVal + "." : ""
-    }`;
-
-  // Provenance is built from any file-level source/provenance info.
-  const provSteps = files
-    .filter((f) => f.source || f.provenance)
-    .map((f) => ({
-      title: f.file_title || "File",
-      meta: f.source || "",
-      detail: f.provenance || "",
-    }));
-  const hasProvenance = provSteps.length > 0;
-
-  const copyCitation = () => {
-    try {
-      if (navigator.clipboard) navigator.clipboard.writeText(citeText);
-    } catch {
-      // ignore clipboard failures
-    }
-    setCiteCopied(true);
-    toast("Citation copied to clipboard");
-    setTimeout(() => setCiteCopied(false), 1900);
-  };
 
   const datasetId = searchParams.get("dataset_id");
 
@@ -1902,88 +1872,10 @@ function DatasetInfo() {
               )}
             </section>
 
-            {/* {hasProvenance && (
-              <section className="sec" id="sec-provenance">
-                <div className="sec-label">How it was produced</div>
-                <h2 className="display">Provenance</h2>
-                <div className="prov">
-                  {provSteps.map((s, i) => (
-                    <div className="prov-step" key={i}>
-                      <div className="prov-rail">
-                        <div className="prov-dot">
-                          <Ic name="file" size={16} sw={1.8} />
-                        </div>
-                        <div className="prov-line"></div>
-                      </div>
-                      <div className="prov-body">
-                        <b>{s.title}</b>
-                        {s.meta && <div className="pm">{s.meta}</div>}
-                        {s.detail && <p>{s.detail}</p>}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </section>
-            )}
-
-            <section className="sec" id="sec-usage">
-              <div className="sec-label">How can I use this data?</div>
-              <h2 className="display">Usage &amp; citation</h2>
-              <div className="usage-lead">
-                <span className="license-chip">
-                  <Ic name="lic" size={15} sw={2} />
-                  {licenseVal || "License not specified"}
-                </span>
-                <span className="muted" style={{ fontSize: "14px" }}>
-                  {isPublic
-                    ? "Publicly available for use with attribution"
-                    : "Access controlled — request permission to reuse"}
-                </span>
-              </div>
-              <div className="usage-grid">
-                <div className="ubox">
-                  <h4>What you can do</h4>
-                  <p>
-                    Reuse and adapt this dataset in line with its license
-                    {licenseVal ? ` (${licenseVal})` : ""}. Give appropriate credit
-                    to {orgName || "the source organization"} and indicate any changes
-                    you make.
-                  </p>
-                </div>
-                <div className="ubox">
-                  <h4>Attribution</h4>
-                  <p>
-                    Cite {orgName || "the source organization"} as the source and link
-                    back to this dataset. A ready-to-use citation is below.
-                  </p>
-                </div>
-              </div>
-              <h4
-                style={{
-                  fontSize: "11px",
-                  letterSpacing: ".14em",
-                  textTransform: "uppercase",
-                  color: "var(--faint)",
-                  marginBottom: "12px",
-                }}
-              >
-                Cite this dataset
-              </h4>
-              <div className="cite-block">
-                <div className="ct">{citeText}</div>
-                <button
-                  className={"copy-btn" + (citeCopied ? " done" : "")}
-                  onClick={copyCitation}
-                >
-                  <Ic name={citeCopied ? "check" : "cite"} size={15} sw={2} />
-                  <span>{citeCopied ? "Copied" : "Copy citation"}</span>
-                </button>
-              </div>
-            </section> */}
           </div>
 
           <aside>
-            <div className="rail">
+            <div className={"rail" + (privileges.view_activity ? " has-activity" : "")}>
               <div className="rail-card">
                 <h4>Details</h4>
                 <div className="rrow">
@@ -2018,10 +1910,6 @@ function DatasetInfo() {
                   <span className="k">Status</span>
                   <span className="v">{dataset.approved ? "Approved" : "Pending"}</span>
                 </div>
-                {/* <div className="rrow">
-                  <span className="k">License</span>
-                  <span className="v mono">{licenseVal || "N/A"}</span>
-                </div> */}
                 <div className="rrow">
                   <span className="k">Files</span>
                   <span className="v mono">{files.length}</span>
@@ -2050,6 +1938,13 @@ function DatasetInfo() {
                     : "Preparing zip…"
                   : "Download"}
               </button>
+              {privileges.view_activity && datasetId && (
+                <DatasetActivityLog
+                  datasetId={datasetId}
+                  refreshKey={activityRefreshKey}
+                  currentUserId={user?.id}
+                />
+              )}
             </div>
           </aside>
         </div>

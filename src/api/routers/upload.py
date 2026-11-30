@@ -11,6 +11,7 @@ from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
+from core.audit_events import record_audit_event
 from core.config import settings
 from db.session import get_session
 from fastapi import (
@@ -265,6 +266,22 @@ async def get_current_user_optional_for_download(
         if user:
             return user
     return None
+
+
+# Display name and File attribute for each field edit_file can change.
+_FILE_AUDIT_FIELDS: tuple[tuple[str, str], ...] = (
+    ("title", "file_title"),
+    ("description", "file_description"),
+    ("provenance", "provenance"),
+    ("source", "source"),
+    ("citation", "cite_as"),
+    ("ground-truthed", "groundtruthed"),
+    ("licence", "permissions"),
+    ("duration", "duration"),
+    ("temporal coverage from", "temporal_from"),
+    ("temporal coverage to", "temporal_to"),
+    ("geography", "geography"),
+)
 
 
 class UploadController:
@@ -795,6 +812,13 @@ class UploadController:
             presigned_data = await self.upload_service.get_presigned_download_url(
                 file_key
             )
+            record_audit_event(
+                "file.downloaded",
+                dataset_id=file_record.dataset_id,
+                target_type="file",
+                target_id=file_id,
+                target_name=file_record.file_title,
+            )
             await _invalidate_dataset_cache(
                 file_record.dataset_id, self.auth_service, self.logger
             )
@@ -915,6 +939,13 @@ class UploadController:
         disposition = (
             f'attachment; filename="{filename}"; '
             f"filename*=UTF-8''{quote(filename)}"
+        )
+        record_audit_event(
+            "dataset.downloaded",
+            dataset_id=dataset_id,
+            target_type="dataset",
+            target_id=dataset_id,
+            target_name=dataset.dataset_title,
         )
         return StreamingResponse(
             body,
@@ -1245,8 +1276,16 @@ class UploadController:
             dataset_row = await self.session.get(Dataset, dataset_id)
             if dataset_row is not None:
                 dataset_row.modified_at = datetime.now(timezone.utc)
+            deleted_title = file_record.file_title
             await self.session.execute(delete(File).where(File.file_id == file_id))
             await self.session.commit()
+            record_audit_event(
+                "file.deleted",
+                dataset_id=dataset_id,
+                target_type="file",
+                target_id=file_id,
+                target_name=deleted_title,
+            )
 
             await _invalidate_dataset_cache(dataset_id, self.auth_service, self.logger)
             await safe_delete_file_document(file_id)
@@ -1334,6 +1373,7 @@ class UploadController:
                     detail="file_title cannot be empty",
                 )
 
+            before = {f: getattr(file_record, a) for f, a in _FILE_AUDIT_FIELDS}
             file_record.file_title = sanitized_title.strip()
             file_record.file_description = sanitize_input(file_description)
             prov = sanitize_input(provenance)
@@ -1375,6 +1415,18 @@ class UploadController:
             self.session.add(file_record)
             await self.session.commit()
             await self.session.refresh(file_record)
+            record_audit_event(
+                "file.updated",
+                dataset_id=dataset_id,
+                target_type="file",
+                target_id=file_id,
+                target_name=file_record.file_title,
+                changed=[
+                    f
+                    for f, a in _FILE_AUDIT_FIELDS
+                    if before[f] != getattr(file_record, a)
+                ],
+            )
             await safe_index_dataset(self.session, dataset_id)
 
             self.logger.info("File updated successfully: file_id=%s", file_id)

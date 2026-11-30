@@ -14,6 +14,7 @@ from core.availability import (
     approved_dataset_visibility_clause,
     AVAILABILITY_PUBLIC,
 )
+from core.audit_events import record_audit_event
 from core.config import settings
 from db.session import get_session
 from fastapi import Depends, HTTPException, status
@@ -625,6 +626,13 @@ class DatasetService:
             )
         )
         await self.session.commit()
+        record_audit_event(
+            "owner.added",
+            dataset_id=dataset_id,
+            target_type="owner",
+            target_id=target_user_id,
+            target_name=target_user.full_name or target_user.email,
+        )
         await safe_index_dataset(self.session, dataset_id)
         if target_user.email and str(target_user.email).strip():
             send_dataset_transfer.apply_async(
@@ -662,6 +670,13 @@ class DatasetService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cannot remove the dataset creator from owners",
             )
+        target_name_result = await self.session.execute(
+            select(User.full_name, User.email).where(User.id == target_user_id)
+        )
+        target_row = target_name_result.first()
+        target_name = (
+            (target_row.full_name or target_row.email) if target_row else None
+        )
         delete_result = await self.session.execute(
             delete(DatasetOwner).where(
                 DatasetOwner.dataset_id == dataset_id,
@@ -674,6 +689,13 @@ class DatasetService:
                 detail="Owner not found",
             )
         await self.session.commit()
+        record_audit_event(
+            "owner.removed",
+            dataset_id=dataset_id,
+            target_type="owner",
+            target_id=target_user_id,
+            target_name=target_name,
+        )
         await safe_index_dataset(self.session, dataset_id)
         return {
             "dataset_id": str(dataset_id),
@@ -961,6 +983,17 @@ class DatasetService:
             organization = await self.get_organization_with_private_status(
                 dataset.organization
             )
+            before_tags_result = await self.session.execute(
+                select(Tag.tag_name)
+                .join(TagDataset, TagDataset.tag_id == Tag.tag_id)
+                .where(TagDataset.dataset_id == dataset_id)
+            )
+            before = {
+                "title": dataset.dataset_title,
+                "description": dataset.dataset_description,
+                "visibility": dataset.availability,
+                "tags": sorted(before_tags_result.scalars().all()),
+            }
             dataset.dataset_title = sanitized_title.strip()
             dataset.dataset_description = sanitize_input(dataset_description)
             dataset.availability = clamp_availability_for_org(
@@ -986,6 +1019,20 @@ class DatasetService:
 
             await self.session.commit()
             await self.session.refresh(dataset, ["tags"])
+            after = {
+                "title": dataset.dataset_title,
+                "description": dataset.dataset_description,
+                "visibility": dataset.availability,
+                "tags": sorted(tag.tag_name for tag in dataset.tags),
+            }
+            record_audit_event(
+                "dataset.updated",
+                dataset_id=dataset_id,
+                target_type="dataset",
+                target_id=dataset_id,
+                target_name=dataset.dataset_title,
+                changed=[k for k in before if before[k] != after[k]],
+            )
             await safe_index_dataset(self.session, dataset_id)
 
             self.logger.info(

@@ -139,6 +139,16 @@ class Settings(BaseSettings):
     AUTO_REMOVE_ORPHANED_UPLOADS: bool = True
     ORPHANED_UPLOAD_EXPIRY_HOURS: int = 24
 
+    # fastapi-audit. Bodies stay off: uploads and dataset responses are large,
+    # and the middleware buffers a captured body in memory. Dataset activity
+    # is stored on the audit row (action, dataset_id, extra_metadata), not as
+    # ORM diffs. Set AUDIT_CONTROL_DB_URL to store logs in a different Postgres
+    # database; otherwise POSTGRES_URL is used.
+    AUDIT_LOG_ANONYMOUS: bool = False
+    AUDIT_CAPTURE_REQUEST_BODY: bool = False
+    AUDIT_CAPTURE_RESPONSE_BODY: bool = False
+    AUDIT_TRUSTED_PROXY_DEPTH: int = 1
+
     AUTO_REMOVE_CONVERTED_FILES: bool = False
     CONVERTED_FILES_EXPIRY_TIME_DAYS: int = 30
     TITILER_BASE_URL: str = ""

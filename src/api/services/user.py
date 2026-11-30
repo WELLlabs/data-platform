@@ -14,6 +14,7 @@ from uuid import UUID
 
 from db.session import get_session
 from fastapi import Depends, HTTPException, status
+from core.audit_events import record_audit_event
 from models.dataset import Dataset
 from models.user import User
 from models.user_contribution import UserContribution
@@ -1510,6 +1511,13 @@ class UserService:
             dataset.approved_by = approver.id
             await self.session.commit()
             await self.session.refresh(dataset)
+            record_audit_event(
+                "dataset.approved",
+                dataset_id=dataset.dataset_id,
+                target_type="dataset",
+                target_id=dataset.dataset_id,
+                target_name=dataset.dataset_title,
+            )
             from services.stats import invalidate_homepage_stats_cache
 
             await invalidate_homepage_stats_cache()
@@ -1565,8 +1573,16 @@ class UserService:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Unauthorized to reject datasets outside your organization",
             )
+        rejected_title = dataset.dataset_title
         await self.session.delete(dataset)
         await self.session.commit()
+        record_audit_event(
+            "dataset.rejected",
+            dataset_id=dataset_id,
+            target_type="dataset",
+            target_id=dataset_id,
+            target_name=rejected_title,
+        )
         await safe_delete_dataset_documents(dataset_id)
         await invalidate_homepage_stats_cache()
 

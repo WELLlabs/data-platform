@@ -5,9 +5,8 @@ import Ic from "../components/wd/Icons";
 import Contour from "../components/wd/Contour";
 import TagMultiSelect from "../components/wd/TagMultiSelect";
 import DatasetActivityLog from "../components/DatasetActivityLog";
+import { useDownloadForm } from "../components/DownloadRequestForm";
 import { useToast } from "../components/wd/Toast";
-import { useBranding } from "../branding";
-import { dsLink } from "../components/wd/DatasetItems";
 import {
   approve_dataset_endpoint,
   dataset_info_endpoint,
@@ -20,6 +19,7 @@ import {
   organization_by_id_endpoint,
   dataset_owners_endpoint,
   list_organizations_endpoint,
+  cloud_native_file_endpoint,
 } from "../api/endpoints";
 import {
   AVAILABILITY_OPTIONS,
@@ -161,7 +161,13 @@ function DatasetInfo() {
     approval: false,
     manage_owners: false,
     view_activity: false,
+    delete_cloud_native: false,
   });
+  const { askForDownloadForm, downloadFormModal } = useDownloadForm();
+  const toast = useToast();
+  const [cloudToRemove, setCloudToRemove] = useState(null);
+  const [removingCloud, setRemovingCloud] = useState(false);
+  const [cloudRemoveError, setCloudRemoveError] = useState("");
   const [activityRefreshKey, setActivityRefreshKey] = useState(0);
   const [showOwnersModal, setShowOwnersModal] = useState(false);
   const [ownerMembers, setOwnerMembers] = useState([]);
@@ -272,6 +278,7 @@ function DatasetInfo() {
           approval: false,
           manage_owners: false,
           view_activity: false,
+          delete_cloud_native: false,
         }
       );
       setActivityRefreshKey((k) => k + 1);
@@ -414,6 +421,34 @@ function DatasetInfo() {
     }
   };
 
+  /**
+   * GET a download endpoint. Visitors who are not signed in fill in the
+   * download form first; its ID goes with the request. If the server asks for
+   * the form anyway (for example, a session that expired), the form is shown
+   * and the request tried once more. Resolves null when the form is cancelled.
+   */
+  const fetchDownload = async (endpoint, params, target) => {
+    let formId = null;
+    if (!user) {
+      formId = await askForDownloadForm(target);
+      if (!formId) return null;
+      params.set("download_request_id", formId);
+    }
+    const get = () =>
+      fetch(`${endpoint}?${params.toString()}`, {
+        method: "GET",
+        credentials: "include",
+      });
+    let response = await get();
+    if (response.status === 428 && !formId) {
+      formId = await askForDownloadForm(target);
+      if (!formId) return null;
+      params.set("download_request_id", formId);
+      response = await get();
+    }
+    return response;
+  };
+
   const handleDownload = async (file) => {
     // Validate required file properties
     if (!file || !file.file_id) {
@@ -431,13 +466,13 @@ function DatasetInfo() {
       const params = new URLSearchParams({
         file_id: file.file_id,
       });
-      const downloadUrl = `${download_url_endpoint}?${params.toString()}`;
-
       // Fetch the presigned download URL
-      const response = await fetch(downloadUrl, {
-        method: "GET",
-        credentials: "include",
+      const response = await fetchDownload(download_url_endpoint, params, {
+        datasetId: dataset?.dataset_id,
+        fileId: file.file_id,
+        title: file.file_title || file.file_name,
       });
+      if (!response) return;
 
       // Handle HTTP errors
       if (!response.ok) {
@@ -464,6 +499,9 @@ function DatasetInfo() {
             break;
           case 404:
             errorMessage = "File not found. It may have been deleted.";
+            break;
+          case 428:
+            // The download form was not accepted; keep the server's message.
             break;
           case 500:
             errorMessage = "Server error. Please try again later.";
@@ -554,10 +592,12 @@ function DatasetInfo() {
     setDownloadError("");
     try {
       const params = new URLSearchParams({ dataset_id: dataset.dataset_id });
-      const response = await fetch(`${download_dataset_endpoint}?${params.toString()}`, {
-        method: "GET",
-        credentials: "include",
+      const response = await fetchDownload(download_dataset_endpoint, params, {
+        datasetId: dataset.dataset_id,
+        fileId: null,
+        title: dataset.dataset_title,
       });
+      if (!response) return;
       if (!response.ok) {
         let errorMessage = "Failed to download dataset";
         try {
@@ -610,6 +650,37 @@ function DatasetInfo() {
     } finally {
       downloadingDatasetRef.current = false;
       setDownloadingDataset(false);
+    }
+  };
+
+  const handleRemoveCloudCopy = async () => {
+    const file = cloudToRemove;
+    if (!file?.file_id) return;
+    setRemovingCloud(true);
+    setCloudRemoveError("");
+    try {
+      const params = new URLSearchParams({ file_id: file.file_id });
+      const response = await fetch(`${cloud_native_file_endpoint}?${params.toString()}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      if (!response.ok) {
+        let msg = "The cloud-optimised copy could not be removed.";
+        try {
+          const body = await response.json();
+          if (typeof body?.detail === "string") msg = body.detail;
+        } catch {
+          // keep default message
+        }
+        throw new Error(msg);
+      }
+      setCloudToRemove(null);
+      toast("Cloud-optimised copy removed");
+      fetchDatasetInfo();
+    } catch (err) {
+      setCloudRemoveError(err.message || "The cloud-optimised copy could not be removed.");
+    } finally {
+      setRemovingCloud(false);
     }
   };
 
@@ -1811,6 +1882,20 @@ function DatasetInfo() {
                                           ? "Processing"
                                           : "Not generated"}
                                     </span>
+                                    {privileges.delete_cloud_native && file.cloud_native_copy && (
+                                      <button
+                                        type="button"
+                                        className="cloud-native-remove"
+                                        onClick={() => {
+                                          setCloudRemoveError("");
+                                          setCloudToRemove(file);
+                                        }}
+                                        title="Remove the cloud-optimised copy the platform made of this file"
+                                      >
+                                        <Ic name="trash" size={12} sw={2} />
+                                        Remove copy
+                                      </button>
+                                    )}
                                   </div>
                                 </div>
                                 )}
@@ -2235,6 +2320,57 @@ function DatasetInfo() {
                 disabled={deletingDataset}
               >
                 {deletingDataset ? "Deleting…" : "Delete dataset"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {downloadFormModal}
+
+      {/* Remove cloud-optimised copy */}
+      {cloudToRemove && (
+        <div
+          className="cmdk-overlay show"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="remove-cloud-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !removingCloud) setCloudToRemove(null);
+          }}
+        >
+          <div className="modal-card">
+            <div className="modal-head">
+              <h3 id="remove-cloud-title">Remove cloud-optimised copy?</h3>
+              <p>{cloudToRemove.file_title || cloudToRemove.file_name}</p>
+            </div>
+            <div className="modal-body">
+              <p style={{ fontSize: "14px", color: "var(--ink-soft)", lineHeight: 1.55 }}>
+                This deletes the copy the platform made for previews. The uploaded file is not
+                affected and can still be downloaded. A new copy is made the next time someone
+                previews this file.
+              </p>
+              {cloudRemoveError && (
+                <div className="form-note err" role="alert" style={{ marginTop: "12px", marginBottom: 0 }}>
+                  <span>{cloudRemoveError}</span>
+                </div>
+              )}
+            </div>
+            <div className="modal-foot">
+              <button
+                className="btn btn-ghost"
+                onClick={() => setCloudToRemove(null)}
+                disabled={removingCloud}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn btn-primary"
+                style={{ background: "#b3402f", borderColor: "#b3402f" }}
+                onClick={handleRemoveCloudCopy}
+                disabled={removingCloud}
+              >
+                {removingCloud ? "Removing\u2026" : "Remove copy"}
               </button>
             </div>
           </div>

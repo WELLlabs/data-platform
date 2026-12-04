@@ -78,6 +78,7 @@ def plan_raster(
     structural_cog: Callable[[], bool],
     candidates: list[str],
     region: tuple[float, float, float, float],
+    footprint: Any = None,
 ) -> RasterPlan:
     """Decide between serving the upload as is and writing a derivative.
 
@@ -88,7 +89,7 @@ def plan_raster(
       LAYOUT=COG tag, or the same structure written by another tool),
       otherwise convert.
     """
-    decision = assess(georef_from_gdalinfo(doc), candidates, region)
+    decision = assess(georef_from_gdalinfo(doc), candidates, region, footprint)
     if decision.status == GEOREF_UNPLACEABLE:
         return RasterPlan(decision, reuse_native=True)
     if decision.needs_rewrite:

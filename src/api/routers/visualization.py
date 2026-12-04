@@ -1,17 +1,21 @@
 """Visualization: /access_file, conversion status, DuckDB table/chart queries."""
 
+import logging
 from typing import List, Optional
 from uuid import UUID
 
+from core.audit_events import record_audit_event
 from db.session import get_session
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from models.file import File
 from models.user import User
 from pydantic import BaseModel, Field
+from models.dataset import Dataset
 from routers.upload import (
     UploadController,
+    _invalidate_dataset_cache,
     get_current_user_optional_for_download,
     get_upload_controller,
 )
@@ -21,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from utils.security import optional_api_key
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 class ChartYColumn(BaseModel):
@@ -133,3 +138,49 @@ async def access_file_chart(
         limit=body.limit,
     )
     return JSONResponse(content=jsonable_encoder(payload), status_code=status.HTTP_200_OK)
+
+
+@router.delete("/cloud_native_file")
+async def delete_cloud_native_file(
+    file_id: UUID = Query(..., description="Native file ID"),
+    user: Optional[User] = Depends(get_current_user_optional_for_download),
+    controller: UploadController = Depends(get_upload_controller),
+    viz: VisualizationService = Depends(get_visualization_service),
+) -> JSONResponse:
+    """
+    Delete the cloud-optimised copy the platform made of a file.
+
+    Allowed for dataset owners, organisation admins and superusers. The
+    uploaded file stays; the next preview makes a new copy.
+    """
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Sign in to continue."
+        )
+    file_record = await controller.session.get(File, file_id)
+    dataset = (
+        await controller.session.get(Dataset, file_record.dataset_id)
+        if file_record is not None
+        else None
+    )
+    if file_record is None or dataset is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="File not found"
+        )
+    if not await controller.dataset_service._can_manage_owners(user, dataset):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only dataset owners and organisation admins can remove cloud-optimised copies.",
+        )
+    result = await viz.remove_cloud_native(file_record)
+    record_audit_event(
+        "file.cloud_native_deleted",
+        dataset_id=file_record.dataset_id,
+        target_type="file",
+        target_id=file_record.file_id,
+        target_name=file_record.file_title,
+    )
+    await _invalidate_dataset_cache(
+        file_record.dataset_id, controller.auth_service, logger
+    )
+    return JSONResponse(content=jsonable_encoder(result), status_code=status.HTTP_200_OK)

@@ -51,6 +51,9 @@ _LAT_MIN, _LAT_MAX = -90.5, 90.5
 # Share of the reprojected footprint that must fall inside the region.
 _REGION_FIT = 0.9
 _EDGE_POINTS = 21
+# Share of data on one surface (land or sea) above which a coastline match
+# counts as confirmed.
+CONFIRMED_SURFACE = 0.95
 
 
 @dataclass(frozen=True)
@@ -133,13 +136,40 @@ def _load_crs(value: Optional[str]):
         return None
 
 
+def _deg(value: float, pos: str, neg: str) -> str:
+    v = float(value)
+    text = f"{abs(v):g}"
+    return f"{text}°{pos if v >= 0 else neg}"
+
+
 def _crs_label(crs) -> str:
     try:
         epsg = crs.to_epsg(min_confidence=70)
     except Exception:
         epsg = None
-    name = getattr(crs, "name", "") or "unnamed CRS"
-    return f"{name} (EPSG:{epsg})" if epsg else name
+    name = getattr(crs, "name", "") or ""
+    if epsg:
+        return f"{name or 'unnamed CRS'} (EPSG:{epsg})"
+    if name and name.lower() != "unknown":
+        return name
+    # A projection given as a PROJ string has no name; describe it.
+    try:
+        import warnings
+
+        method = crs.coordinate_operation.method_name
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            params = crs.to_dict()
+        lon0, lat0 = params.get("lon_0"), params.get("lat_0")
+        datum = crs.ellipsoid.name if crs.ellipsoid else ""
+        where = (
+            f" centred on {_deg(lon0, 'E', 'W')}, {_deg(lat0, 'N', 'S')}"
+            if lon0 is not None and lat0 is not None
+            else ""
+        )
+        return f"{method}{where}" + (f" ({datum})" if datum else "")
+    except Exception:
+        return "a custom projection"
 
 
 def to_wgs84_bounds(
@@ -231,14 +261,84 @@ def _assumed(code: str, lonlat, problem: str, why: str, tried) -> GeorefDecision
     )
 
 
+def _pct(share: float) -> str:
+    return f"{share * 100:.0f} per cent"
+
+
+def _by_coastline(
+    bounds: tuple[float, float, float, float],
+    candidates: Sequence[str],
+    region: tuple[float, float, float, float],
+    problem: str,
+    footprint,
+    tried: tuple[str, ...],
+) -> Optional[GeorefDecision]:
+    """Pick the candidate that lines the data's outline up with coastlines.
+
+    Candidates that place the data in the expected region are scored first;
+    when none of them fits well, every candidate that places it inside its
+    own area of use is scored too. Returns None when nothing can be scored.
+    """
+    scored = []
+    for code, lonlat in _fitting_candidates(bounds, candidates, region):
+        fit = footprint.fit(code)
+        if fit is not None:
+            scored.append((fit, code, lonlat))
+    if not scored or max(f.surface for f, _, _ in scored) < CONFIRMED_SURFACE:
+        seen = {code for _, code, _ in scored}
+        for code in candidates:
+            if code in seen:
+                continue
+            lonlat = _fits_own_area(code, bounds)
+            if lonlat is None:
+                continue
+            fit = footprint.fit(code)
+            if fit is not None:
+                scored.append((fit, code, lonlat))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0].score, reverse=True)
+    fit, code, lonlat = scored[0]
+    label = _crs_label(_load_crs(code))
+    surface = "land" if fit.on_land else "sea"
+    if fit.surface >= CONFIRMED_SURFACE:
+        why = (
+            f"the projection that lines the data up best with real coastlines "
+            f"({_pct(fit.surface)} of it falls on {surface})"
+        )
+    else:
+        why = (
+            f"the closest of the common projections, though it does not line the "
+            f"data up well with real coastlines (only {_pct(fit.surface)} of it "
+            f"falls on {surface}), so the location is uncertain"
+        )
+    decision = _assumed(code, lonlat, problem, why, tried)
+    logger.info(
+        "Coastline check chose %s: %s",
+        code,
+        ", ".join(f"{c} {f.score:.3f}/{f.surface:.3f}" for f, c, _ in scored[:5]),
+    )
+    return decision
+
+
 def _guess(
     bounds: tuple[float, float, float, float],
     candidates: Sequence[str],
     region: tuple[float, float, float, float],
     problem: str,
+    footprint=None,
 ) -> GeorefDecision:
-    """Place the raster with the most likely candidate projection."""
+    """Place the raster with the most likely candidate projection.
+
+    With a ``footprint`` (see ``services.raster_footprint``) whose data has an
+    outline, the candidate that best matches real coastlines wins. Without
+    one, the configured order decides.
+    """
     tried = tuple(candidates)
+    if footprint is not None and getattr(footprint, "has_outline", False):
+        decision = _by_coastline(bounds, candidates, region, problem, footprint, tried)
+        if decision is not None:
+            return decision
     fits = _fitting_candidates(bounds, candidates, region)
     if len(fits) == 1:
         code, lonlat = fits[0]
@@ -276,8 +376,12 @@ def assess(
     info: RasterGeoref,
     candidates: Sequence[str],
     region: tuple[float, float, float, float],
+    footprint=None,
 ) -> GeorefDecision:
-    """Return how the raster should be placed on the map."""
+    """Return how the raster should be placed on the map.
+
+    ``footprint`` (optional) lets a guess be checked against coastlines.
+    """
     bounds = native_bounds(info.geotransform, info.width, info.height) if info.geotransform else None
 
     if bounds is None:
@@ -318,6 +422,7 @@ def assess(
             region,
             "The file has no coordinate reference system and its coordinates are not "
             "longitude and latitude.",
+            footprint,
         )
 
     if crs.is_geographic:
@@ -329,6 +434,7 @@ def assess(
             region,
             f"The file is labelled {_crs_label(crs)}, which uses degrees, but its "
             "coordinates are in metres.",
+            footprint,
         )
 
     lonlat = to_wgs84_bounds(crs, bounds)
@@ -357,6 +463,7 @@ def assess(
         [c for c in candidates if _crs_label(_load_crs(c)) != own],
         region,
         f"The file is labelled {own}, but its coordinates do not fit that projection.",
+        footprint,
     )
 
 

@@ -4,7 +4,10 @@ from datetime import datetime
 from typing import Optional
 from uuid import UUID, uuid4
 
+from typing import Any
+
 from sqlalchemy import DateTime, ForeignKey, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
@@ -55,6 +58,11 @@ class ConvertedFile(Base):
     georef_status: Mapped[Optional[str]] = mapped_column(String(length=16), nullable=True)
     # Plain-language explanation shown in the preview when not "ok".
     georef_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # GeoPackages with several vector layers: one cloud-optimised file per
+    # layer, as {"layers": [{name, key, format, feature_count,
+    # geometry_type}], "rasters_not_shown": n, "layers_not_shown": [...]}.
+    # ``file_key`` and ``format`` describe the first layer. NULL otherwise.
+    layers: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONB, nullable=True)
 
 
 class FileAccessLog(Base):

@@ -32,7 +32,14 @@ from schemas.user import DatasetOwnerCreate
 from utils.security import mask_apikey, optional_api_key
 from services.auth import AuthService, RedisStrategy, get_auth_service, get_redis, get_upload_jobs_redis
 from services.dataset import DatasetService, get_dataset_service
-from services.dataset_activity import get_dataset_activity
+from services.dataset_activity import (
+    ACTION_LABELS,
+    ANONYMOUS_ACTOR,
+    ActivityFilters,
+    action_options,
+    get_dataset_activity,
+    get_dataset_activity_actors,
+)
 from services.organization import OrganizationService, get_organization_service
 from services.upload import UploadService, get_upload_service
 from services.user import UserService, get_user_service
@@ -128,6 +135,7 @@ async def _compute_privileges(
         "approval": False,
         "manage_owners": False,
         "view_activity": False,
+        "delete_cloud_native": False,
     }
     if current_user is None and not (apikey and apikey.strip()):
         return default_privileges
@@ -196,6 +204,8 @@ async def _compute_privileges(
         # Owners, organisation admins and superusers: the same people who
         # can manage owners. The log shows who viewed and changed what.
         "view_activity": manage_owners,
+        # Remove the cloud-optimised copies the platform made of files.
+        "delete_cloud_native": manage_owners,
     }
 
 
@@ -561,6 +571,7 @@ class DatasetController:
 
             viz = VisualizationService(self.dataset_service.session, self.upload_service)
             converted_status = await viz.statuses_for_files([f.file_id for f in files])
+            with_copies = await viz.files_with_copies(list(files))
             dataset_downloads = sum(
                 file_downloads.get(f.file_id, 0) for f in files
             )
@@ -579,7 +590,10 @@ class DatasetController:
                 "modified_at": dataset.modified_at.isoformat()
                 if dataset.modified_at
                 else None,
-                "organization": dataset.organization,
+                # A string, so the response can be cached as JSON.
+                "organization": str(dataset.organization)
+                if dataset.organization
+                else None,
                 "organization_name": organization_name,
                 "availability": dataset.availability,
                 "downloads": dataset_downloads,
@@ -643,6 +657,8 @@ class DatasetController:
                             (plan and plan.cloud_native)
                             or conv_status == STATUS_AVAILABLE
                         ),
+                        # A copy the platform made, which owners can remove.
+                        "cloud_native_copy": f.file_id in with_copies,
                     }
                 )
 
@@ -1374,25 +1390,10 @@ async def dataset_info(
         )
 
 
-@router.get("/dataset_activity")
-async def dataset_activity(
-    dataset_id: UUID = Query(..., description="Dataset ID (UUID)"),
-    limit: int = Query(25, ge=1, le=100, description="Rows per page"),
-    offset: int = Query(0, ge=0, description="Rows to skip"),
-    kind: str = Query(
-        "all",
-        pattern="^(all|edits|owners|downloads)$",
-        description="Filter: all, edits, owners or downloads",
-    ),
-    user: User = Depends(get_current_active_user),
-    controller: DatasetController = Depends(get_dataset_controller),
-):
-    """
-    Activity log for a dataset: who did what, when, and to which item.
-
-    Visible to dataset owners, organisation admins and superusers.
-    Reads events stored in the audit_logs table by the audit middleware.
-    """
+async def _activity_dataset(
+    dataset_id: UUID, user: User, controller: "DatasetController"
+) -> Dataset:
+    """The dataset, if ``user`` may read its activity log."""
     service = controller.dataset_service
     result = await service.session.execute(
         select(Dataset).where(Dataset.dataset_id == dataset_id)
@@ -1407,9 +1408,85 @@ async def dataset_activity(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to view this dataset's activity.",
         )
+    return dataset
+
+
+@router.get("/dataset_activity")
+async def dataset_activity(
+    dataset_id: UUID = Query(..., description="Dataset ID (UUID)"),
+    limit: int = Query(25, ge=1, le=100, description="Rows per page"),
+    offset: int = Query(0, ge=0, description="Rows to skip"),
+    kind: str = Query(
+        "all",
+        pattern="^(all|edits|owners|downloads)$",
+        description="Filter: all, edits, owners or downloads",
+    ),
+    action: Optional[str] = Query(
+        None,
+        max_length=64,
+        description="One action, e.g. file.downloaded. Overrides kind.",
+    ),
+    actor: Optional[str] = Query(
+        None,
+        max_length=64,
+        description="User ID (UUID), or 'anonymous' for downloads made through the public form",
+    ),
+    since: Optional[datetime] = Query(
+        None, description="Entries at or after this time (ISO 8601)"
+    ),
+    until: Optional[datetime] = Query(
+        None, description="Entries before this time (ISO 8601)"
+    ),
+    q: Optional[str] = Query(
+        None,
+        max_length=200,
+        description="Search item names, emails and download-form details",
+    ),
+    user: User = Depends(get_current_active_user),
+    controller: DatasetController = Depends(get_dataset_controller),
+):
+    """
+    Activity log for a dataset: who did what, when, and to which item.
+
+    Visible to dataset owners, organisation admins and superusers.
+    Reads events stored in the audit_logs table by the audit middleware.
+    """
+    await _activity_dataset(dataset_id, user, controller)
+    if action and action not in ACTION_LABELS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown action filter"
+        )
+    actor_value = (actor or "").strip() or None
+    if actor_value and actor_value != ANONYMOUS_ACTOR:
+        try:
+            actor_value = str(UUID(actor_value))
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="actor must be a user ID or 'anonymous'",
+            )
+    since_value = _aware(since)
+    until_value = _aware(until)
+    if since_value and until_value and since_value >= until_value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The start date must be before the end date.",
+        )
+    filters = ActivityFilters(
+        kind=kind,
+        action=action,
+        actor=actor_value,
+        since=since_value,
+        until=until_value,
+        q=q,
+    )
     try:
         return await get_dataset_activity(
-            service.session, dataset_id, limit, offset, kind
+            controller.dataset_service.session,
+            dataset_id,
+            limit,
+            offset,
+            filters=filters,
         )
     except Exception as e:
         logger.exception("Error reading activity for dataset_id=%s: %s", dataset_id, e)
@@ -1417,6 +1494,35 @@ async def dataset_activity(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Error loading dataset activity",
         )
+
+
+@router.get("/dataset_activity/filters")
+async def dataset_activity_filters(
+    dataset_id: UUID = Query(..., description="Dataset ID (UUID)"),
+    user: User = Depends(get_current_active_user),
+    controller: DatasetController = Depends(get_dataset_controller),
+):
+    """Choices for the activity log filters: the people in the log, and actions."""
+    await _activity_dataset(dataset_id, user, controller)
+    try:
+        actors = await get_dataset_activity_actors(
+            controller.dataset_service.session, dataset_id
+        )
+    except Exception as e:
+        logger.exception(
+            "Error reading activity filters for dataset_id=%s: %s", dataset_id, e
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Error loading activity filters",
+        )
+    return {**actors, "actions": action_options()}
+
+
+def _aware(value: Optional[datetime]) -> Optional[datetime]:
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
 @router.get("/user_datasets")

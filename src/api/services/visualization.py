@@ -20,6 +20,7 @@ from services.formats import (
     VIEWER_RASTER_MAP,
     VIEWER_VECTOR_MAP,
     FormatPlan,
+    derived_keys,
     mime_for_cloud_format,
     plan_for_format,
 )
@@ -144,18 +145,92 @@ class VisualizationService:
             select(ConvertedFile).where(ConvertedFile.native_file_id == native_file_id)
         )
         rows = list(result.scalars().all())
+        native = await self.session.get(File, native_file_id)
+        native_key = native.file_key if native is not None else None
         for row in rows:
-            if not row.file_key:
-                continue
-            native = await self.session.get(File, native_file_id)
-            if native is not None and row.file_key == native.file_key:
-                continue
-            try:
-                await self.upload_service.delete_object(row.file_key)
-            except Exception:
-                self.logger.warning(
-                    "Failed to delete converted object %s", row.file_key
+            for key in derived_keys(row.file_key, row.layers, native_key):
+                try:
+                    await self.upload_service.delete_object(key)
+                except Exception:
+                    self.logger.warning("Failed to delete converted object %s", key)
+
+    async def files_with_copies(self, files: list[File]) -> set[UUID]:
+        """Files with a cloud-optimised copy the platform made and stored.
+
+        A file uploaded in a cloud-optimised format has a record that points
+        at the upload itself; it has no separate copy and is not included.
+        """
+        native_keys = {f.file_id: f.file_key for f in files}
+        if not native_keys:
+            return set()
+        result = await self.session.execute(
+            select(ConvertedFile.native_file_id, ConvertedFile.file_key)
+            .where(ConvertedFile.native_file_id.in_(list(native_keys)))
+            .where(ConvertedFile.status == STATUS_AVAILABLE)
+        )
+        return {
+            native_id
+            for native_id, key in result.all()
+            if key and key != native_keys.get(native_id)
+        }
+
+    async def remove_cloud_native(self, file_record: File) -> dict[str, Any]:
+        """Delete the platform's cloud-optimised copies of a file.
+
+        The upload itself is never touched. Records are marked removed and
+        their objects deleted from S3, so the next preview makes a new copy.
+        Refused while a conversion is running, because the worker would mark
+        its record available again when it finishes.
+        """
+        rows = await self._rows(file_record.file_id)
+        if any(
+            r.status == STATUS_PROCESSING and not self._is_stale(r) for r in rows
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "A cloud-optimised copy of this file is being made. "
+                    "Try again when it has finished."
+                ),
+            )
+        copies = [
+            r
+            for r in rows
+            if derived_keys(r.file_key, getattr(r, "layers", None), file_record.file_key)
+        ]
+        if not copies:
+            if rows:
+                detail = (
+                    "This file was uploaded in a cloud-optimised format, "
+                    "so there is no separate copy to remove."
                 )
+            else:
+                detail = "This file has no cloud-optimised copy."
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+
+        # Retire every record, including stale processing ones and the
+        # record of an earlier check, so the next view starts afresh.
+        for row in rows:
+            row.status = STATUS_REMOVED
+        await self.session.commit()
+
+        deleted, failed = 0, 0
+        for row in copies:
+            for key in derived_keys(
+                row.file_key, getattr(row, "layers", None), file_record.file_key
+            ):
+                try:
+                    await self.upload_service.delete_object(key)
+                    deleted += 1
+                except Exception:
+                    failed += 1
+                    self.logger.warning("Could not delete cloud-optimised copy %s", key)
+        return {
+            "file_id": str(file_record.file_id),
+            "removed_copies": len(copies),
+            "deleted_objects": deleted,
+            "failed_objects": failed,
+        }
 
     def _plan(self, file_record: File) -> FormatPlan:
         plan = plan_for_format(file_record.file_format, file_record.file_key)
@@ -188,16 +263,54 @@ class VisualizationService:
         await self.session.commit()
         converted.last_accessed = now
 
-    async def _presign(self, converted: ConvertedFile) -> dict[str, Any]:
-        data = await self.upload_service.get_presigned_download_url(
-            converted.file_key,
-            inline=True,
-            content_type=mime_for_cloud_format(converted.format),
+    async def _presign_key(self, key: str, fmt: str) -> dict[str, Any]:
+        return await self.upload_service.get_presigned_download_url(
+            key, inline=True, content_type=mime_for_cloud_format(fmt)
         )
-        return {
+
+    async def _presign(self, converted: ConvertedFile) -> dict[str, Any]:
+        data = await self._presign_key(converted.file_key, converted.format)
+        out: dict[str, Any] = {
             "access_url": data.get("download_url"),
             "key": converted.file_key,
             "expires_in": data.get("expires_in"),
+        }
+        info = getattr(converted, "layers", None)
+        if isinstance(info, dict):
+            out.update(await self._layer_payload(converted, info))
+            for layer in out["layers"]:
+                if layer["access_url"] is None:
+                    layer["access_url"] = out["access_url"]
+        return out
+
+    async def _layer_payload(
+        self, converted: ConvertedFile, info: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Each layer of a multi-layer GeoPackage, with its own signed URL."""
+        layers = []
+        for layer in info.get("layers") or []:
+            if not isinstance(layer, dict) or not layer.get("key"):
+                continue
+            fmt = str(layer.get("format") or converted.format)
+            if layer["key"] == converted.file_key:
+                url = None
+            else:
+                url = (await self._presign_key(layer["key"], fmt)).get("download_url")
+            layers.append(
+                {
+                    "name": layer.get("name") or "Layer",
+                    "format": fmt,
+                    "feature_count": layer.get("feature_count"),
+                    "geometry_type": layer.get("geometry_type"),
+                    "access_url": url,
+                }
+            )
+        return {
+            "layers": layers,
+            "rasters_not_shown": int(info.get("rasters_not_shown") or 0),
+            "layers_not_shown": [
+                str(n) for n in (info.get("layers_not_shown") or []) if n
+            ],
         }
 
     def _payload(
@@ -492,13 +605,13 @@ class VisualizationService:
         """Retire a derivative so the file is processed again."""
         converted.status = STATUS_REMOVED
         await self.session.commit()
-        if converted.file_key and converted.file_key != file_record.file_key:
+        for key in derived_keys(
+            converted.file_key, getattr(converted, "layers", None), file_record.file_key
+        ):
             try:
-                await self.upload_service.delete_object(converted.file_key)
+                await self.upload_service.delete_object(key)
             except Exception:
-                self.logger.warning(
-                    "Could not delete superseded derivative %s", converted.file_key
-                )
+                self.logger.warning("Could not delete superseded derivative %s", key)
 
     def _enqueue_conversion(self, cloud_file_id: UUID) -> None:
         from core.celery import celery_app

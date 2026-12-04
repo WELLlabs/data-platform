@@ -35,6 +35,8 @@ visualization = [
     "duckdb>=1.2.0",
     "pyproj>=3.6.0",
     "rio-cogeo>=5.4",
+    # 1 km land/sea mask (MIT), used to check raster placement against coastlines.
+    "global-land-mask>=1.0.0",
 ]
 
 [tool.pytest.ini_options]

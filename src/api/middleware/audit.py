@@ -164,6 +164,17 @@ async def ensure_audit_schema(conn) -> None:
     )
 
 
+# Downloads by people who are not signed in are kept even when
+# AUDIT_LOG_ANONYMOUS is off: the download form details go into the dataset log.
+_PUBLIC_DOWNLOAD_PATHS = frozenset({"/download_url", "/download_dataset"})
+
+
+def is_public_download_path(path: str) -> bool:
+    if path.startswith("/api/"):
+        path = path[len("/api") :]
+    return path in _PUBLIC_DOWNLOAD_PATHS
+
+
 def is_auth_audit_path(path: str) -> bool:
     """Login and registration have no session cookie yet, but must be stored."""
     return path == "/auth" or path.startswith("/auth/")
@@ -251,7 +262,10 @@ class PortalAuditMiddleware(AuditMiddleware):
             logger.warning("Audit actor resolution failed", exc_info=True)
             actor = None
 
-        if actor is None and is_auth_audit_path(scope.get("path", "")):
+        path = scope.get("path", "")
+        if actor is None and (
+            is_auth_audit_path(path) or is_public_download_path(path)
+        ):
             actor = _ANONYMOUS_ACTOR
 
         token: Token[Any] = _resolved_actor.set(actor)

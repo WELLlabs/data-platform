@@ -18,6 +18,7 @@ from typing import Any, Iterable
 from uuid import UUID
 
 _MAX_NAME = 255
+_MAX_LONG = 1000
 
 _events: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "portal_audit_events", default=None
@@ -45,6 +46,13 @@ def _text(value: Any) -> str | None:
     return text[:_MAX_NAME] if text else None
 
 
+def _long_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text[:_MAX_LONG] if text else None
+
+
 def record_audit_event(
     action: str,
     *,
@@ -53,6 +61,7 @@ def record_audit_event(
     target_id: UUID | str | None = None,
     target_name: str | None = None,
     changed: Iterable[str] | None = None,
+    requester: dict[str, Any] | None = None,
 ) -> None:
     """Attach a dataset activity event to the current request.
 
@@ -63,6 +72,8 @@ def record_audit_event(
         target_id: ID of the object acted on.
         target_name: Display name of the object at the time of the action.
         changed: Field names that an edit changed.
+        requester: Name, email, organisation and purpose given on the public
+            download form by someone who is not signed in.
     """
     events = _events.get()
     if events is None or dataset_id is None:
@@ -77,4 +88,11 @@ def record_audit_event(
     changed_list = [c for c in (changed or []) if c]
     if changed_list:
         event["changed"] = changed_list
+    if requester:
+        details = {
+            key: _text(requester.get(key))
+            for key in ("name", "email", "organisation")
+        }
+        details["purpose"] = _long_text(requester.get("purpose"))
+        event["requester"] = {k: v for k, v in details.items() if v}
     events.append(event)

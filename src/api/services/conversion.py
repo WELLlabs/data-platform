@@ -6,11 +6,13 @@ Runs only on the isolated Celery CPU worker (not the API process).
 from __future__ import annotations
 
 import csv
+import json
 import logging
 import os
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence, Union
 
@@ -273,6 +275,34 @@ def _count_features(src: Path, timeout: int) -> int:
     return total
 
 
+def _write_flatgeobuf(
+    ogr: str, out: Path, src: Path, timeout: int, layer: Optional[str] = None
+) -> None:
+    """Write FlatGeobuf for the map preview.
+
+    FlatGeobuf's spatial index rejects a feature with no geometry, and one
+    such feature (for example a point at ``[nan, nan]``) stops the whole
+    conversion. Those features have no place on a map, so the conversion is
+    run again leaving them out; every other feature is kept.
+    """
+    cmd = [
+        ogr, "-f", "FlatGeobuf", "-t_srs", "EPSG:4326",
+        "-nlt", "PROMOTE_TO_MULTI", str(out), str(src),
+    ]
+    if layer is not None:
+        cmd.append(layer)
+    try:
+        _run(cmd, timeout=timeout)
+        return
+    except ConversionError as exc:
+        if "NULL geometry" not in str(exc):
+            raise
+    logger.info("Leaving out features without geometry from the preview of %s", src.name)
+    if out.exists():
+        out.unlink()
+    _run([cmd[0], "-skipfailures", *cmd[1:]], timeout=timeout)
+
+
 def convert_vector(src: Path, dest_dir: Path, timeout: int) -> tuple[Path, str]:
     dest_dir.mkdir(parents=True, exist_ok=True)
     count = _count_features(src, timeout)
@@ -287,13 +317,141 @@ def convert_vector(src: Path, dest_dir: Path, timeout: int) -> tuple[Path, str]:
             raise ConversionError("PMTiles conversion failed")
         return dest, "pmtiles"
     dest = dest_dir / "converted.fgb"
-    _run(
-        [ogr, "-f", "FlatGeobuf", "-t_srs", "EPSG:4326", "-nlt", "PROMOTE_TO_MULTI", str(dest), str(src)],
-        timeout=timeout,
-    )
+    _write_flatgeobuf(ogr, dest, src, timeout)
     if not dest.exists():
         raise ConversionError("FlatGeobuf conversion failed")
     return dest, "flatgeobuf"
+
+
+@dataclass(frozen=True)
+class VectorLayer:
+    name: str
+    feature_count: Optional[int]
+    geometry_type: Optional[str]
+
+
+_LAYER_LINE = re.compile(r"^\s*\d+:\s+(.+?)\s+\(([^()]*)\)\s*$")
+
+
+def _layers_from_json(text: str) -> list[VectorLayer]:
+    doc = json.loads(text or "{}")
+    layers: list[VectorLayer] = []
+    for layer in doc.get("layers") or []:
+        name = str(layer.get("name") or "").strip()
+        fields = layer.get("geometryFields") or []
+        if not name or not fields:
+            continue  # attribute-only tables have nothing to draw
+        count = layer.get("featureCount")
+        geom = fields[0].get("type") if isinstance(fields[0], dict) else None
+        layers.append(
+            VectorLayer(
+                name,
+                int(count) if isinstance(count, int) and count >= 0 else None,
+                str(geom) if geom else None,
+            )
+        )
+    return layers
+
+
+def _layers_from_text(text: str) -> list[VectorLayer]:
+    layers: list[VectorLayer] = []
+    for line in (text or "").splitlines():
+        m = _LAYER_LINE.match(line)
+        if not m:
+            continue
+        name, geom = m.group(1).strip(), m.group(2).strip()
+        if geom.lower() == "none":
+            continue
+        layers.append(VectorLayer(name, None, geom or None))
+    return layers
+
+
+def list_vector_layers(src: Path, timeout: int) -> list[VectorLayer]:
+    """Vector layers with geometry, in the file's own order.
+
+    Uses ``ogrinfo -json`` (GDAL 3.7 and later) and falls back to the plain
+    listing. Raster tables of a GeoPackage are not vector layers.
+    """
+    info = _ogrinfo()
+    if not info:
+        raise ConversionError("GDAL ogrinfo is not installed")
+    try:
+        proc = _run([info, "-so", "-json", str(src)], timeout=min(timeout, 120))
+        return _layers_from_json(proc.stdout)
+    except (ConversionError, ValueError):
+        logger.info("ogrinfo -json unavailable; listing layers as text")
+    proc = _run([info, "-so", "-q", str(src)], timeout=min(timeout, 120))
+    return _layers_from_text(proc.stdout)
+
+
+def _layer_feature_count(src: Path, layer: str, timeout: int) -> int:
+    info = _ogrinfo()
+    if not info:
+        raise ConversionError("GDAL ogrinfo is not installed")
+    proc = _run([info, "-so", str(src), layer], timeout=min(timeout, 120))
+    for line in (proc.stdout or "").splitlines():
+        if "Feature Count" in line:
+            try:
+                return max(0, int(line.split(":")[-1].strip()))
+            except ValueError:
+                break
+    raise ConversionError(f"Could not count features in layer {layer}")
+
+
+def convert_vector_layer(
+    src: Path, layer: VectorLayer, dest: Path, timeout: int
+) -> tuple[Path, str, int]:
+    """Convert one layer: FlatGeobuf, or PMTiles above the feature limit.
+
+    ``dest`` is the path without its suffix. Returns the file, its format
+    and the feature count.
+    """
+    if layer.name.startswith("-"):
+        raise ConversionError(f"Unsupported layer name: {layer.name}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    count = layer.feature_count
+    if count is None:
+        count = _layer_feature_count(src, layer.name, timeout)
+    ogr = _ogr2ogr()
+    if count > VECTOR_FEATURE_LIMIT:
+        out = dest.with_suffix(".pmtiles")
+        _run(
+            [ogr, "-f", "PMTiles", "-t_srs", "EPSG:4326", str(out), str(src), layer.name],
+            timeout=timeout,
+        )
+        fmt = "pmtiles"
+    else:
+        out = dest.with_suffix(".fgb")
+        _write_flatgeobuf(ogr, out, src, timeout, layer.name)
+        fmt = "flatgeobuf"
+    if not out.exists():
+        raise ConversionError(f"Layer {layer.name} was not converted")
+    return out, fmt, count
+
+
+def raster_tables(src: Path, timeout: int) -> list[str]:
+    """GDAL names of the raster tables in a GeoPackage, first one first.
+
+    A GeoPackage with one raster table opens as that raster; one with several
+    lists them as subdatasets (``GPKG:<path>:<table>``).
+    """
+    try:
+        from services.raster_inspect import gdalinfo_json
+
+        doc = gdalinfo_json(str(src), _run, timeout=min(timeout, 120))
+    except Exception:
+        return []
+    # Several raster tables: GDAL lists subdatasets and reports no bands
+    # (the container's own size is a placeholder, so it is not checked).
+    subs = ((doc.get("metadata") or {}).get("SUBDATASETS")) or {}
+    names = []
+    i = 1
+    while f"SUBDATASET_{i}_NAME" in subs:
+        names.append(str(subs[f"SUBDATASET_{i}_NAME"]))
+        i += 1
+    if names:
+        return names
+    return [str(src)] if doc.get("bands") else []
 
 
 _COG_LAYOUT = re.compile(r"layout\s*[=:]\s*['\"]?COG\b", re.IGNORECASE)

@@ -158,10 +158,16 @@ class Settings(BaseSettings):
     # when several do, the first in this list wins, so the order is the
     # priority. EPSG:7755 is the India NSF LCC used by NRSC/Bhuvan. UTM 43N
     # and 44N cover Karnataka and Maharashtra, so they come before the
-    # other zones.
+    # other zones. The last entry is an India-centred Albers Equal Area
+    # (not in the EPSG registry) used for some all-India rasters. Entries may
+    # be EPSG codes or PROJ strings, separated by commas.
+    # When the raster has empty pixels around its data, the candidates are
+    # ranked by how well they line its outline up with real coastlines
+    # (services/raster_footprint.py), and the order only breaks ties.
     RASTER_CRS_CANDIDATES: str = (
         "EPSG:7755,EPSG:3857,EPSG:32643,EPSG:32644,EPSG:32642,"
-        "EPSG:32645,EPSG:32646,EPSG:32647"
+        "EPSG:32645,EPSG:32646,EPSG:32647,"
+        "+proj=aea +lat_1=28 +lat_2=12 +lat_0=20 +lon_0=78 +x_0=2000000 +y_0=2000000 +datum=WGS84 +units=m +no_defs"
     )
     RASTER_EXPECTED_REGION: str = "60,-5,105,40"
 

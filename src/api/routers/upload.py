@@ -64,6 +64,12 @@ from services.upload import (
     get_upload_service,
 )
 from services.upload_completion import complete_upload_job
+from services.download_request import (
+    DownloadRequestCreate,
+    create_download_request,
+    requester_details,
+    spend_download_request,
+)
 from services.zip_stream import open_dataset_download
 from services.upload_job import get_job_status
 from services.typesense_index import (
@@ -784,12 +790,26 @@ class UploadController:
         file_id: UUID,
         apikey: Optional[str],
         user: Optional[User],
+        download_request_id: Optional[UUID] = None,
     ) -> JSONResponse:
-        """Presigned URL that counts as a download."""
+        """Presigned URL that counts as a download.
+
+        Someone who is not signed in must send the ID of a filled-in
+        download form for this file (see ``/download_request``).
+        """
         try:
             file_record, _dataset, file_key = await self._accessible_file_for_read(
                 file_id, apikey, user
             )
+            requester = None
+            if user is None:
+                form = await spend_download_request(
+                    self.session,
+                    download_request_id,
+                    file_record.dataset_id,
+                    file_id,
+                )
+                requester = requester_details(form)
             try:
                 stmt = pg_insert(FileDownloadCount).values(
                     file_id=file_id,
@@ -834,6 +854,7 @@ class UploadController:
                 target_type="file",
                 target_id=file_id,
                 target_name=file_record.file_title,
+                requester=requester,
             )
             await _invalidate_dataset_cache(
                 file_record.dataset_id, self.auth_service, self.logger
@@ -855,12 +876,55 @@ class UploadController:
                 detail="Error generating download URL",
             )
 
+    async def create_download_request(
+        self, body: DownloadRequestCreate, user: Optional[User]
+    ) -> JSONResponse:
+        dataset_id = body.dataset_id
+        if body.file_id is not None:
+            file_record = await self.session.get(File, body.file_id)
+            if file_record is None or (
+                dataset_id is not None and file_record.dataset_id != dataset_id
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="File not found in this dataset",
+                )
+            dataset_id = file_record.dataset_id
+        dataset = await self.session.get(Dataset, dataset_id)
+        if dataset is None or not await self.dataset_service.viewer_can_see(
+            dataset, user
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Dataset not found",
+            )
+        try:
+            row = await create_download_request(self.session, body, dataset_id)
+        except Exception:
+            await self.session.rollback()
+            self.logger.exception(
+                "Could not store download form for dataset_id=%s", dataset_id
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Could not save the download form. Please try again.",
+            )
+        return JSONResponse(
+            content={"download_request_id": str(row.id)},
+            status_code=status.HTTP_201_CREATED,
+        )
+
     async def download_dataset_zip(
         self,
         dataset_id: UUID,
         user: Optional[User],
+        download_request_id: Optional[UUID] = None,
     ) -> StreamingResponse:
-        """Zip every file in the dataset and count a download on each file."""
+        """Zip every file in the dataset and count a download on each file.
+
+        Someone who is not signed in must send the ID of a download form
+        filled in for the whole dataset.
+        """
         dataset, files = await self.dataset_service.get_dataset_and_files(dataset_id)
         if not await self.dataset_service.viewer_can_see(dataset, user):
             raise HTTPException(
@@ -910,6 +974,13 @@ class UploadController:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="No downloadable files were found for this dataset.",
             )
+
+        requester = None
+        if user is None:
+            form = await spend_download_request(
+                self.session, download_request_id, dataset_id, None
+            )
+            requester = requester_details(form)
 
         try:
             for member in members:
@@ -962,6 +1033,7 @@ class UploadController:
             target_type="dataset",
             target_id=dataset_id,
             target_name=dataset.dataset_title,
+            requester=requester,
         )
         return StreamingResponse(
             body,
@@ -1659,6 +1731,10 @@ async def complete_multipart(
 @router.get("/download_url")
 async def get_download_url(
     file_id: UUID = Query(..., description="File ID (UUID) for the file to download"),
+    download_request_id: Optional[UUID] = Query(
+        None,
+        description="ID from /download_request; required when not signed in",
+    ),
     apikey: Optional[str] = Depends(optional_api_key),
     user: Optional[User] = Depends(get_current_user_optional_for_download),
     controller: UploadController = Depends(get_upload_controller),
@@ -1680,12 +1756,18 @@ async def get_download_url(
             - 404: File record or S3 object not found
             - 500: Internal server error
     """
-    return await controller.get_download_url(file_id, apikey, user)
+    return await controller.get_download_url(
+        file_id, apikey, user, download_request_id
+    )
 
 
 @router.get("/download_dataset")
 async def download_dataset(
     dataset_id: UUID = Query(..., description="Dataset ID whose files should be zipped"),
+    download_request_id: Optional[UUID] = Query(
+        None,
+        description="ID from /download_request; required when not signed in",
+    ),
     user: Optional[User] = Depends(get_current_user_optional_for_download),
     controller: UploadController = Depends(get_upload_controller),
 ):
@@ -1695,7 +1777,27 @@ async def download_dataset(
     Uses the same visibility rules as /download_url. Each file included in the
     zip gets one download count, and a download log row when the user is known.
     """
-    return await controller.download_dataset_zip(dataset_id, user)
+    return await controller.download_dataset_zip(
+        dataset_id, user, download_request_id
+    )
+
+
+@router.post("/download_request")
+async def download_request(
+    body: DownloadRequestCreate,
+    user: Optional[User] = Depends(get_current_user_optional_for_download),
+    controller: UploadController = Depends(get_upload_controller),
+):
+    """
+    Store the public download form and return its ID.
+
+    Someone who is not signed in gives their name, email address,
+    organisation and purpose. The ID is passed to /download_url (with
+    ``file_id``) or /download_dataset (without) as ``download_request_id``,
+    is good for one download within 30 minutes, and puts these details into
+    the dataset's activity log. Signed-in users do not need it.
+    """
+    return await controller.create_download_request(body, user)
 
 
 @router.post("/add_file")

@@ -7,6 +7,8 @@ import {
 } from "../api/endpoints";
 import Ic from "../components/wd/Icons";
 import Contour from "../components/wd/Contour";
+import { useAuth } from "../contexts/AuthContext";
+import { useDownloadForm } from "../components/DownloadRequestForm";
 
 const DocumentViewer = lazy(() => import("../components/visualize/DocumentViewer"));
 const TableChartViewer = lazy(() => import("../components/visualize/TableChartViewer"));
@@ -29,6 +31,8 @@ export default function FilePreview() {
   const [errorMsg, setErrorMsg] = useState("");
   const [payload, setPayload] = useState(null);
   const [downloading, setDownloading] = useState(false);
+  const { user } = useAuth();
+  const { askForDownloadForm, downloadFormModal } = useDownloadForm();
 
   const applyPayload = useCallback((data) => {
     if (data.status === "available") {
@@ -116,10 +120,24 @@ export default function FilePreview() {
     if (!fileId || downloading) return;
     setDownloading(true);
     try {
-      const resp = await fetch(`${download_url_endpoint}?${new URLSearchParams({ file_id: fileId })}`, {
-        method: "GET",
-        credentials: "include",
-      });
+      const target = { datasetId, fileId, title };
+      const query = new URLSearchParams({ file_id: fileId });
+      let formId = null;
+      if (!user) {
+        // Visitors who are not signed in fill in the download form first.
+        formId = await askForDownloadForm(target);
+        if (!formId) return;
+        query.set("download_request_id", formId);
+      }
+      const get = () =>
+        fetch(`${download_url_endpoint}?${query}`, { method: "GET", credentials: "include" });
+      let resp = await get();
+      if (resp.status === 428 && !formId) {
+        formId = await askForDownloadForm(target);
+        if (!formId) return;
+        query.set("download_request_id", formId);
+        resp = await get();
+      }
       if (!resp.ok) throw new Error("Could not start download.");
       const data = await resp.json();
       const url = data.download_url || data.presigned_download_url;
@@ -130,7 +148,7 @@ export default function FilePreview() {
     } finally {
       setDownloading(false);
     }
-  }, [fileId, downloading]);
+  }, [fileId, downloading, user, askForDownloadForm, datasetId, title]);
 
   useEffect(() => {
     document.title = `Preview · ${title}`;
@@ -210,7 +228,13 @@ export default function FilePreview() {
                 <TableChartViewer fileId={fileId} />
               )}
               {viewer === "vector_map" && (
-                <VectorMapViewer url={payload.access_url} format={payload.format} />
+                <VectorMapViewer
+                  url={payload.access_url}
+                  format={payload.format}
+                  layers={payload.layers}
+                  rastersNotShown={payload.rasters_not_shown || 0}
+                  layersNotShown={payload.layers_not_shown || []}
+                />
               )}
               {viewer === "raster_map" && (
                 <RasterMapViewer
@@ -222,6 +246,12 @@ export default function FilePreview() {
                   georefStatus={payload.georef_status}
                   georefNote={payload.georef_note}
                 />
+              )}
+              {viewer === "raster_map" && payload.rasters_not_shown > 0 && (
+                <p className="map-layers-note map-layers-note-solo">
+                  This file has {payload.rasters_not_shown + 1} raster layers. Only the first is
+                  shown in this preview.
+                </p>
               )}
               {(viewer === "image" || viewer === "text" || viewer === "media" || viewer === "embed") && (
                 <MediaViewer
@@ -241,6 +271,7 @@ export default function FilePreview() {
           )}
         </div>
       </div>
+      {downloadFormModal}
     </div>
   );
 }

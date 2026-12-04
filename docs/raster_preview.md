@@ -52,6 +52,34 @@ every raster with a geotransform is placed on the map:
    area of use, anywhere in the world (for example Web Mercator metres over
    Europe).
 
+### Checking guesses against coastlines
+
+Several candidates can put a raster's box in the expected region; for
+example, an all-India raster in metres fits both UTM 42N and an
+India-centred Albers by box alone, but UTM 42N moves it about 500 km east.
+When the raster has empty pixels around its data,
+`services/raster_footprint.py` reads a small overview (at most 512 pixels a
+side, from the COG's overviews) and places its data mask on a global 1 km
+land/sea mask (`global-land-mask`) under each candidate:
+
+* **surface**: the share of data pixels on one surface, land or sea.
+* **edge**: the share of empty pixels just outside the data that are on the
+  other surface, that is, how much of the data's edge follows a coastline.
+
+The candidate with the best combined score (70 per cent surface, 30 per cent
+edge) wins, whatever its position in the list. At 95 per cent surface or more
+the note says the projection lines the data up with real coastlines; below
+that it says the location is uncertain. A fill value that is not declared as
+nodata (for example 0 or -9999 around the data) is detected from the image
+border. Rasters with no empty pixels, or with almost no data, have no outline
+to check, and the list order decides as before. The overview is read only
+when a guess is needed, so files with a sound label cost nothing extra.
+
+`RASTER_CRS_CANDIDATES` accepts EPSG codes and PROJ strings. The default
+list ends with the India-centred Albers Equal Area
+(`+proj=aea +lat_1=28 +lat_2=12 +lat_0=20 +lon_0=78 +x_0=2000000 +y_0=2000000 +datum=WGS84`),
+which is not in the EPSG registry.
+
 Every guess is stored as `assumed`, and the viewer shows a note naming the
 projection used, and the alternatives when several fit. A CRS that converts
 the coordinates cleanly is always used as is.

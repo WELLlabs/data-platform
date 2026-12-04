@@ -232,6 +232,7 @@ export default function FilePreview() {
                   url={payload.access_url}
                   format={payload.format}
                   layers={payload.layers}
+                  titilerUrl={payload.titiler_url || ""}
                   rastersNotShown={payload.rasters_not_shown || 0}
                   layersNotShown={payload.layers_not_shown || []}
                 />

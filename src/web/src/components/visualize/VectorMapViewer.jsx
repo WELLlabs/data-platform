@@ -1,16 +1,57 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { normaliseBounds, planRender } from "./RasterMapViewer";
 
-const OSM_STYLE = {
-  version: 8,
-  sources: {
-    osm: {
-      type: "raster",
-      tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
-      tileSize: 256,
-      attribution: "© OpenStreetMap",
-    },
+/**
+ * Base maps offered in the layer control, like Leaflet's base layers.
+ * Each provider's tile usage policy asks for its attribution, which the map
+ * shows in its corner.
+ */
+export const BASE_MAPS = [
+  {
+    id: "osm",
+    label: "OpenStreetMap",
+    tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+    maxzoom: 19,
+    attribution: "© OpenStreetMap contributors",
   },
-  layers: [{ id: "osm", type: "raster", source: "osm" }],
+  {
+    id: "osm-hot",
+    label: "OpenStreetMap.HOT",
+    tiles: [
+      "https://a.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png",
+      "https://b.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png",
+    ],
+    maxzoom: 19,
+    attribution:
+      "© OpenStreetMap contributors, tiles style by Humanitarian OpenStreetMap Team hosted by OpenStreetMap France",
+  },
+  {
+    id: "topo",
+    label: "OpenTopoMap",
+    tiles: [
+      "https://a.tile.opentopomap.org/{z}/{x}/{y}.png",
+      "https://b.tile.opentopomap.org/{z}/{x}/{y}.png",
+    ],
+    maxzoom: 17,
+    attribution: "Map data © OpenStreetMap contributors, SRTM | Map style © OpenTopoMap (CC-BY-SA)",
+  },
+  { id: "none", label: "No base map" },
+];
+
+// Invisible marker layers that keep the drawing order fixed whatever order
+// the layers finish loading in: base map, then rasters, then vectors.
+const BASE_TOP = "z-base-top";
+const RASTER_TOP = "z-raster-top";
+const VECTOR_TOP = "z-vector-top";
+const MAP_STYLE = {
+  version: 8,
+  sources: {},
+  layers: [
+    { id: "background", type: "background", paint: { "background-color": "#f2efe9" } },
+    { id: BASE_TOP, type: "background", layout: { visibility: "none" } },
+    { id: RASTER_TOP, type: "background", layout: { visibility: "none" } },
+    { id: VECTOR_TOP, type: "background", layout: { visibility: "none" } },
+  ],
 };
 
 function boundsFromHeader(header) {
@@ -53,7 +94,7 @@ function bboxOf(geojson) {
   ];
 }
 
-// Colours for layers, in order; a single layer keeps the first.
+// Colours for vector layers, in order; a single layer keeps the first.
 export const LAYER_COLOURS = [
   "#2563eb",
   "#d97706",
@@ -127,6 +168,40 @@ async function loadFlatgeobuf(url, isCancelled) {
   return { kind: "geojson", data: fc, bounds: bboxOf(fc) };
 }
 
+/** A raster layer through TiTiler, styled the way single raster previews are. */
+async function loadRaster(url, titilerUrl) {
+  if (!titilerUrl) throw new Error("Raster layers need the TiTiler service.");
+  const getJson = async (path, extra) => {
+    const params = new URLSearchParams({ url });
+    Object.entries(extra || {}).forEach(([k, v]) => {
+      (Array.isArray(v) ? v : [v]).forEach((item) => params.append(k, String(item)));
+    });
+    const resp = await fetch(`${titilerUrl}/${path}?${params.toString()}`);
+    if (!resp.ok) throw new Error(`TiTiler ${path} returned ${resp.status}`);
+    return resp.json();
+  };
+  const [tilejson, info] = await Promise.all([
+    getJson("WebMercatorQuad/tilejson.json"),
+    getJson("info"),
+  ]);
+  const bounds = normaliseBounds(tilejson && tilejson.bounds);
+  if (bounds.invalid) throw new Error("This raster layer has no usable location.");
+  const plan = await planRender(info || {}, { bidx: 1, rescale: null, getJson });
+  if (plan.empty) throw new Error("This raster layer has no data to draw.");
+  const params = new URLSearchParams({ url });
+  plan.bands.forEach((b) => params.append("bidx", String(b)));
+  if (plan.rescale) params.set("rescale", plan.rescale);
+  if (plan.ramp) params.set("colormap_name", "viridis");
+  if (plan.nodata != null) params.set("nodata", String(plan.nodata));
+  return {
+    kind: "raster",
+    tiles: [`${titilerUrl}/tiles/WebMercatorQuad/{z}/{x}/{y}.png?${params.toString()}`],
+    maxzoom: Number.isFinite(tilejson && tilejson.maxzoom) ? tilejson.maxzoom : 22,
+    bounds: bounds.box,
+    ramp: Boolean(plan.ramp),
+  };
+}
+
 function VectorLayers({ Source, Layer, index, loaded, colour, visible }) {
   const visibility = visible ? "visible" : "none";
   const fill = { "fill-color": colour, "fill-opacity": 0.25 };
@@ -136,9 +211,9 @@ function VectorLayers({ Source, Layer, index, loaded, colour, visible }) {
   if (loaded.kind === "pmtiles") {
     return (
       <Source id={`${id}-pm`} type="vector" url={loaded.pmUrl}>
-        <Layer id={`${id}-pm-fill`} type="fill" source-layer={loaded.sourceLayer} layout={{ visibility }} paint={fill} />
-        <Layer id={`${id}-pm-line`} type="line" source-layer={loaded.sourceLayer} layout={{ visibility }} paint={line} />
-        <Layer id={`${id}-pm-circle`} type="circle" source-layer={loaded.sourceLayer} layout={{ visibility }} paint={circle} />
+        <Layer id={`${id}-pm-fill`} type="fill" source-layer={loaded.sourceLayer} beforeId={VECTOR_TOP} layout={{ visibility }} paint={fill} />
+        <Layer id={`${id}-pm-line`} type="line" source-layer={loaded.sourceLayer} beforeId={VECTOR_TOP} layout={{ visibility }} paint={line} />
+        <Layer id={`${id}-pm-circle`} type="circle" source-layer={loaded.sourceLayer} beforeId={VECTOR_TOP} layout={{ visibility }} paint={circle} />
       </Source>
     );
   }
@@ -147,6 +222,7 @@ function VectorLayers({ Source, Layer, index, loaded, colour, visible }) {
       <Layer
         id={`${id}-fill`}
         type="fill"
+        beforeId={VECTOR_TOP}
         filter={["match", ["geometry-type"], ["Polygon", "MultiPolygon"], true, false]}
         layout={{ visibility }}
         paint={fill}
@@ -154,6 +230,7 @@ function VectorLayers({ Source, Layer, index, loaded, colour, visible }) {
       <Layer
         id={`${id}-line`}
         type="line"
+        beforeId={VECTOR_TOP}
         filter={["match", ["geometry-type"], ["Point", "MultiPoint"], false, true]}
         layout={{ visibility }}
         paint={line}
@@ -161,6 +238,7 @@ function VectorLayers({ Source, Layer, index, loaded, colour, visible }) {
       <Layer
         id={`${id}-circle`}
         type="circle"
+        beforeId={VECTOR_TOP}
         filter={["match", ["geometry-type"], ["Point", "MultiPoint"], true, false]}
         layout={{ visibility }}
         paint={circle}
@@ -169,99 +247,208 @@ function VectorLayers({ Source, Layer, index, loaded, colour, visible }) {
   );
 }
 
+function RasterLayer({ Source, Layer, index, loaded, visible }) {
+  return (
+    <Source
+      id={`viz-${index}-raster`}
+      type="raster"
+      tiles={loaded.tiles}
+      tileSize={256}
+      maxzoom={loaded.maxzoom}
+      // Only ask TiTiler for tiles that touch the raster; others return 404.
+      bounds={loaded.bounds ? loaded.bounds.flat() : undefined}
+    >
+      <Layer
+        id={`viz-${index}-raster-layer`}
+        type="raster"
+        beforeId={RASTER_TOP}
+        layout={{ visibility: visible ? "visible" : "none" }}
+        paint={{ "raster-opacity": 0.85 }}
+      />
+    </Source>
+  );
+}
+
+function LayersIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden="true">
+      <path d="m12 3 9 5-9 5-9-5 9-5Z" />
+      <path d="m3 13 9 5 9-5" />
+    </svg>
+  );
+}
+
+function Swatch({ layer, index }) {
+  if (layer.kind === "raster") {
+    return <span className="map-lc-swatch is-raster" aria-hidden="true" />;
+  }
+  return (
+    <span
+      className="map-lc-swatch"
+      style={{ background: LAYER_COLOURS[index % LAYER_COLOURS.length] }}
+      aria-hidden="true"
+    />
+  );
+}
+
 /**
- * Switch the layers of a multi-layer file on and off, like Leaflet's layers
- * control: a button on the map that opens a list of checkboxes.
+ * Layer control in the style of Leaflet's L.control.layers: base maps as
+ * radio buttons, a divider, then each layer of the file as a checkbox. It
+ * starts open on wide screens and folds into a layers button on small ones.
  */
-export function LayerControl({ layers, results, visible, onToggle, onAll, rastersNotShown, layersNotShown }) {
-  const [open, setOpen] = useState(true);
+export function LayerControl({
+  baseMap,
+  onBaseMap,
+  layers,
+  results,
+  visible,
+  onToggle,
+  onAll,
+  rastersNotShown = 0,
+  layersNotShown = [],
+}) {
+  const uid = useId();
+  const [open, setOpen] = useState(
+    () => typeof window === "undefined" || !window.matchMedia || !window.matchMedia("(max-width: 640px)").matches
+  );
   const isReady = (i) => Boolean(results[i] && results[i].status === "ready");
   const ready = layers.filter((_, i) => isReady(i)).length;
   const shown = layers.filter((_, i) => isReady(i) && visible[i]).length;
+
+  if (!open) {
+    return (
+      <div className="map-lc">
+        <button
+          type="button"
+          className="map-lc-collapsed"
+          onClick={() => setOpen(true)}
+          aria-expanded="false"
+          aria-controls={`${uid}-panel`}
+          aria-label={`Layers (${shown} of ${ready} shown)`}
+          title="Layers"
+        >
+          <LayersIcon />
+        </button>
+      </div>
+    );
+  }
+
   return (
-    <div className="map-layers">
-      <button
-        type="button"
-        className="map-layers-toggle"
-        aria-expanded={open}
-        aria-controls="map-layers-panel"
-        onClick={() => setOpen((o) => !o)}
-      >
-        Layers ({shown} of {ready} shown)
-      </button>
-      {open && (
-        <div className="map-layers-panel" id="map-layers-panel">
-          <div className="map-layers-all">
+    <div className="map-lc">
+      <div className="map-lc-panel" id={`${uid}-panel`}>
+        <div className="map-lc-head">
+          <span className="map-lc-title">
+            Layers <span className="map-lc-count">({shown} of {ready} shown)</span>
+          </span>
+          <button
+            type="button"
+            className="map-lc-close"
+            onClick={() => setOpen(false)}
+            aria-expanded="true"
+            aria-controls={`${uid}-panel`}
+            aria-label="Hide the layers list"
+            title="Hide"
+          >
+            ×
+          </button>
+        </div>
+
+        <fieldset className="map-lc-group">
+          <legend className="sr-only">Base map</legend>
+          {BASE_MAPS.map((b) => (
+            <label key={b.id} className="map-lc-row">
+              <input
+                type="radio"
+                name={`${uid}-base`}
+                value={b.id}
+                checked={baseMap === b.id}
+                onChange={() => onBaseMap(b.id)}
+              />
+              <span className="map-lc-name">{b.label}</span>
+            </label>
+          ))}
+        </fieldset>
+
+        <div className="map-lc-sep" role="presentation" />
+
+        <fieldset className="map-lc-group">
+          <legend className="sr-only">Layers in this file</legend>
+          {layers.map((layer, i) => {
+            const r = results[i];
+            const failed = r && r.status === "error";
+            const loading = !r;
+            const meta = failed
+              ? "Could not load"
+              : loading
+                ? "Loading…"
+                : layer.kind === "raster"
+                  ? "Raster"
+                  : Number.isFinite(layer.feature_count)
+                    ? layer.feature_count.toLocaleString("en-IN")
+                    : "";
+            return (
+              <label
+                key={`${layer.name}-${i}`}
+                className={"map-lc-row" + (failed ? " is-failed" : "")}
+                title={failed && r.error ? r.error : layer.name}
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(visible[i]) && !failed}
+                  disabled={failed || loading}
+                  onChange={() => onToggle(i)}
+                />
+                <Swatch layer={layer} index={i} />
+                <span className="map-lc-name">{layer.name || `Layer ${i + 1}`}</span>
+                <span className="map-lc-meta">{meta}</span>
+              </label>
+            );
+          })}
+        </fieldset>
+
+        {layers.length > 2 && (
+          <div className="map-lc-all">
             <button type="button" onClick={() => onAll(true)}>Show all</button>
             <button type="button" onClick={() => onAll(false)}>Hide all</button>
           </div>
-          <ul>
-            {layers.map((layer, i) => {
-              const r = results[i];
-              const failed = r && r.status === "error";
-              const loading = !r;
-              return (
-                <li key={`${layer.name}-${i}`}>
-                  <label className={failed ? "is-failed" : undefined}>
-                    <input
-                      type="checkbox"
-                      checked={Boolean(visible[i]) && !failed}
-                      disabled={failed || loading}
-                      onChange={() => onToggle(i)}
-                    />
-                    <span
-                      className="map-layers-swatch"
-                      style={{ background: LAYER_COLOURS[i % LAYER_COLOURS.length] }}
-                      aria-hidden="true"
-                    />
-                    <span className="map-layers-name" title={layer.name}>
-                      {layer.name || `Layer ${i + 1}`}
-                    </span>
-                    <span className="map-layers-meta">
-                      {failed
-                        ? "Could not load"
-                        : loading
-                          ? "Loading…"
-                          : Number.isFinite(layer.feature_count)
-                            ? layer.feature_count.toLocaleString("en-IN")
-                            : ""}
-                    </span>
-                  </label>
-                </li>
-              );
-            })}
-          </ul>
-          {(rastersNotShown > 0 || layersNotShown.length > 0) && (
-            <p className="map-layers-note">
-              {rastersNotShown > 0 &&
-                `${rastersNotShown} raster ${rastersNotShown === 1 ? "layer is" : "layers are"} not shown in this preview. `}
-              {layersNotShown.length > 0 &&
-                `Not shown: ${layersNotShown.join(", ")}.`}
-            </p>
-          )}
-        </div>
-      )}
+        )}
+        {(rastersNotShown > 0 || layersNotShown.length > 0) && (
+          <p className="map-lc-note">
+            {rastersNotShown > 0 &&
+              `${rastersNotShown} raster ${rastersNotShown === 1 ? "layer is" : "layers are"} not shown in this preview. `}
+            {layersNotShown.length > 0 && `Not shown: ${layersNotShown.join(", ")}.`}
+          </p>
+        )}
+      </div>
     </div>
   );
 }
 
 /**
- * Vector map preview. A file with several layers (a GeoPackage) passes
- * `layers`, each with its own URL and format, and gets a layer control;
- * otherwise `url` and `format` describe one layer.
+ * Map preview for vector files and multi-layer GeoPackages. A file with
+ * several layers passes `layers`, each with its own URL, format and kind
+ * (vector or raster); otherwise `url` and `format` describe one vector layer.
+ * Raster layers are drawn through TiTiler (`titilerUrl`).
  */
-export default function VectorMapViewer({ url, format, layers, rastersNotShown = 0, layersNotShown = [] }) {
+export default function VectorMapViewer({
+  url,
+  format,
+  layers,
+  titilerUrl = "",
+  rastersNotShown = 0,
+  layersNotShown = [],
+}) {
   const sources = useMemo(
     () =>
       Array.isArray(layers) && layers.length
-        ? layers.map((l) => ({ ...l, url: l.access_url }))
-        : [{ name: null, url, format }],
+        ? layers.map((l) => ({ ...l, url: l.access_url, kind: l.kind || (l.format === "cog" ? "raster" : "vector") }))
+        : [{ name: null, url, format, kind: "vector" }],
     [layers, url, format]
   );
-  const multi = sources.length > 1;
   const [mapMod, setMapMod] = useState(null);
   const [results, setResults] = useState([]);
   const [visible, setVisible] = useState([]);
+  const [baseMap, setBaseMap] = useState("osm");
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -286,7 +473,13 @@ export default function VectorMapViewer({ url, format, layers, rastersNotShown =
     const isCancelled = () => cancelled;
     sources.forEach((src, i) => {
       const fmt = (src.format || "").toLowerCase();
-      (fmt === "pmtiles" ? loadPmtiles(src.url) : loadFlatgeobuf(src.url, isCancelled))
+      const load =
+        src.kind === "raster"
+          ? loadRaster(src.url, titilerUrl)
+          : fmt === "pmtiles"
+            ? loadPmtiles(src.url)
+            : loadFlatgeobuf(src.url, isCancelled);
+      load
         .then((loaded) => {
           if (cancelled || !loaded) return;
           setResults((prev) => {
@@ -306,7 +499,7 @@ export default function VectorMapViewer({ url, format, layers, rastersNotShown =
         });
     });
     return () => { cancelled = true; };
-  }, [sources]);
+  }, [sources, titilerUrl]);
 
   const settled = sources.every((_, i) => results[i]);
   const ready = results.filter((r) => r && r.status === "ready");
@@ -314,6 +507,7 @@ export default function VectorMapViewer({ url, format, layers, rastersNotShown =
     () => (settled ? unionBounds(results.filter((r) => r && r.status === "ready").map((r) => r.bounds)) : null),
     [settled, results]
   );
+  const multi = sources.length > 1;
 
   useEffect(() => {
     if (!settled || ready.length) return;
@@ -322,6 +516,9 @@ export default function VectorMapViewer({ url, format, layers, rastersNotShown =
     else if (first && first.error === "This layer has no features to draw.") setError("This file has no features to draw.");
     else setError(`Could not load vector features for this file.${first && first.error ? ` ${first.error}` : ""}`);
   }, [settled, ready.length, results, multi]);
+
+  const toggle = useCallback((i) => setVisible((v) => v.map((on, j) => (j === i ? !on : on))), []);
+  const showAll = useCallback((on) => setVisible(sources.map(() => on)), [sources]);
 
   const initialView = useMemo(() => {
     if (!bounds) return { longitude: 78.96, latitude: 20.59, zoom: 4 };
@@ -356,43 +553,58 @@ export default function VectorMapViewer({ url, format, layers, rastersNotShown =
       <Map
         key={bounds ? bounds.flat().join(",") : "default"}
         mapLib={import("maplibre-gl")}
-        mapStyle={OSM_STYLE}
+        mapStyle={MAP_STYLE}
         initialViewState={initialView}
         style={{ width: "100%", height: "70vh", borderRadius: 10 }}
         maxBounds={maxBounds}
       >
-        {sources.map((_, i) =>
-          results[i] && results[i].status === "ready" ? (
+        {BASE_MAPS.filter((b) => b.tiles).map((b) => (
+          <Source
+            key={b.id}
+            id={`base-${b.id}`}
+            type="raster"
+            tiles={b.tiles}
+            tileSize={256}
+            maxzoom={b.maxzoom}
+            attribution={b.attribution}
+          >
+            <Layer
+              id={`base-${b.id}-layer`}
+              type="raster"
+              beforeId={BASE_TOP}
+              layout={{ visibility: baseMap === b.id ? "visible" : "none" }}
+            />
+          </Source>
+        ))}
+        {sources.map((src, i) => {
+          const r = results[i];
+          if (!r || r.status !== "ready") return null;
+          return r.kind === "raster" ? (
+            <RasterLayer key={i} Source={Source} Layer={Layer} index={i} loaded={r} visible={Boolean(visible[i])} />
+          ) : (
             <VectorLayers
               key={i}
               Source={Source}
               Layer={Layer}
               index={i}
-              loaded={results[i]}
+              loaded={r}
               colour={LAYER_COLOURS[i % LAYER_COLOURS.length]}
               visible={Boolean(visible[i])}
             />
-          ) : null
-        )}
+          );
+        })}
       </Map>
-      {multi && (
-        <LayerControl
-          layers={sources}
-          results={results}
-          visible={visible}
-          onToggle={(i) => setVisible((v) => v.map((on, j) => (j === i ? !on : on)))}
-          onAll={(on) => setVisible(sources.map(() => on))}
-          rastersNotShown={rastersNotShown}
-          layersNotShown={layersNotShown}
-        />
-      )}
-      {!multi && (rastersNotShown > 0 || layersNotShown.length > 0) && (
-        <p className="map-layers-note map-layers-note-solo">
-          {rastersNotShown > 0 &&
-            `${rastersNotShown} raster ${rastersNotShown === 1 ? "layer is" : "layers are"} not shown in this preview. `}
-          {layersNotShown.length > 0 && `Not shown: ${layersNotShown.join(", ")}.`}
-        </p>
-      )}
+      <LayerControl
+        baseMap={baseMap}
+        onBaseMap={setBaseMap}
+        layers={sources.map((s, i) => ({ ...s, name: s.name || (multi ? `Layer ${i + 1}` : "This file") }))}
+        results={results}
+        visible={visible}
+        onToggle={toggle}
+        onAll={showAll}
+        rastersNotShown={rastersNotShown}
+        layersNotShown={layersNotShown}
+      />
     </div>
   );
 }

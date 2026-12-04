@@ -162,14 +162,16 @@ def _convert_raster(session, row, native, bucket: str) -> dict:
 
 
 def _convert_geopackage(session, row, native, bucket: str) -> dict:
-    """Convert a GeoPackage for the map preview.
+    """Convert a GeoPackage for the map preview, one file per layer.
 
-    Every vector layer becomes its own cloud-optimised file (FlatGeobuf, or
-    PMTiles above the feature limit), so the preview can switch layers on
-    and off. They are listed in ``row.layers``; ``file_key`` is the first.
-    A layer that fails is left out and named in the preview.
+    Every vector layer becomes FlatGeobuf (PMTiles above the feature limit)
+    and every raster table a COG, so the preview can switch each layer on
+    and off. They are listed in ``row.layers`` in the file's order, vectors
+    first; ``file_key`` and ``format`` describe the first layer. A layer that
+    fails is left out and named in the preview.
 
-    Without vector layers, the first raster table is shown as a COG.
+    A GeoPackage holding a single raster table and nothing else takes the
+    ordinary raster path, with its georeferencing checks.
     """
     from datetime import datetime, timezone
 
@@ -177,8 +179,8 @@ def _convert_geopackage(session, row, native, bucket: str) -> dict:
         ConversionError,
         convert_cog,
         convert_vector_layer,
+        geopackage_raster_tables,
         list_vector_layers,
-        raster_tables,
     )
     from services.formats import (
         MAX_PREVIEW_LAYERS,
@@ -191,58 +193,61 @@ def _convert_geopackage(session, row, native, bucket: str) -> dict:
         work = Path(tmp)
         src = work / f"native{suffix}"
         _download(bucket, native.file_key, src)
-        layers = list_vector_layers(src, 180)
-        rasters = raster_tables(src, 180)
+        vectors = list_vector_layers(src, 180)
+        rasters = geopackage_raster_tables(src, 180)
 
-        if not layers:
-            if not rasters:
-                raise ConversionError(
-                    "This GeoPackage has no layers that can be drawn on a map."
-                )
-            if rasters[0] == str(src):
-                # One raster table: the full raster path, with its checks.
-                return _convert_raster(session, row, native, bucket)
-            out = convert_cog(Path(rasters[0]), work / "out" / "converted.tif", timeout=1700)
-            dest_key = f"converted/{native.file_id}/{row.cloud_file_id}.tif"
-            _upload(bucket, dest_key, out, mime_for_cloud_format("cog"))
-            row.bucket = bucket
-            row.file_key = dest_key
-            row.format = "cog"
-            row.layers = {"layers": [], "rasters_not_shown": len(rasters) - 1}
-            row.status = STATUS_AVAILABLE
-            row.last_accessed = datetime.now(timezone.utc)
-            session.commit()
-            return {"ok": True, "key": dest_key, "format": "cog"}
+        if not vectors and not rasters:
+            raise ConversionError(
+                "This GeoPackage has no layers that can be drawn on a map."
+            )
+        if not vectors and len(rasters) == 1:
+            return _convert_raster(session, row, native, bucket)
 
-        shown = layers[:MAX_PREVIEW_LAYERS]
+        planned = [("vector", layer) for layer in vectors] + [
+            ("raster", table) for table in rasters
+        ]
+        shown = planned[:MAX_PREVIEW_LAYERS]
         converted: list[dict] = []
         failed: list[str] = []
+        prefix = f"converted/{native.file_id}/{row.cloud_file_id}"
         try:
-            for i, layer in enumerate(shown, start=1):
-                try:
-                    out, fmt, count = convert_vector_layer(
-                        src, layer, work / "out" / f"layer-{i}", timeout=1700
-                    )
-                except ConversionError as exc:
-                    logger.warning(
-                        "GeoPackage layer %r of %s was not converted: %s",
-                        layer.name,
-                        native.file_id,
-                        exc,
-                    )
-                    failed.append(layer.name)
-                    continue
-                key = f"converted/{native.file_id}/{row.cloud_file_id}/layer-{i}{out.suffix}"
-                _upload(bucket, key, out, mime_for_cloud_format(fmt))
-                converted.append(
-                    {
-                        "name": layer.name,
-                        "key": key,
-                        "format": fmt,
+            for i, (kind, item) in enumerate(shown, start=1):
+                if kind == "vector":
+                    name = item.name
+                    try:
+                        out, fmt, count = convert_vector_layer(
+                            src, item, work / "out" / f"layer-{i}", timeout=1700
+                        )
+                    except ConversionError as exc:
+                        logger.warning(
+                            "GeoPackage layer %r of %s was not converted: %s",
+                            name, native.file_id, exc,
+                        )
+                        failed.append(name)
+                        continue
+                    entry = {
+                        "kind": "vector",
                         "feature_count": count,
-                        "geometry_type": layer.geometry_type,
+                        "geometry_type": item.geometry_type,
                     }
-                )
+                else:
+                    name, gdal_name = item
+                    try:
+                        out = convert_cog(
+                            Path(gdal_name), work / "out" / f"layer-{i}.tif", timeout=1700
+                        )
+                    except ConversionError as exc:
+                        logger.warning(
+                            "GeoPackage raster %r of %s was not converted: %s",
+                            name, native.file_id, exc,
+                        )
+                        failed.append(name)
+                        continue
+                    fmt = "cog"
+                    entry = {"kind": "raster", "feature_count": None, "geometry_type": None}
+                key = f"{prefix}/layer-{i}{out.suffix}"
+                _upload(bucket, key, out, mime_for_cloud_format(fmt))
+                converted.append({"name": name, "key": key, "format": fmt, **entry})
         except Exception:
             # Do not leave half a set of layer files behind.
             client = get_s3_client()
@@ -261,8 +266,11 @@ def _convert_geopackage(session, row, native, bucket: str) -> dict:
         row.format = first["format"]
         row.layers = {
             "layers": converted,
-            "rasters_not_shown": len(rasters),
-            "layers_not_shown": failed + [layer.name for layer in layers[MAX_PREVIEW_LAYERS:]],
+            "rasters_not_shown": 0,
+            "layers_not_shown": failed + [
+                (item.name if kind == "vector" else item[0])
+                for kind, item in planned[MAX_PREVIEW_LAYERS:]
+            ],
         }
         row.status = STATUS_AVAILABLE
         row.last_accessed = datetime.now(timezone.utc)

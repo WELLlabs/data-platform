@@ -184,3 +184,53 @@ def test_other_flatgeobuf_errors_still_fail(monkeypatch, tmp_path):
         assert "Unable to open" in str(exc)
     else:
         raise AssertionError("expected ConversionError")
+
+
+def test_raster_tables_are_read_from_gpkg_contents(tmp_path):
+    import sqlite3
+
+    src = tmp_path / "multi-file.gpkg"
+    con = sqlite3.connect(src)
+    con.execute("CREATE TABLE gpkg_contents (table_name TEXT, data_type TEXT)")
+    con.executemany(
+        "INSERT INTO gpkg_contents VALUES (?, ?)",
+        [("bbox", "features"), ("multi-file", "tiles"), ("wucs", "features"), ("dem", "2d-gridded-coverage")],
+    )
+    con.commit()
+    con.close()
+    assert conversion.geopackage_raster_tables(src, 10) == [
+        ("multi-file", f"GPKG:{src}:multi-file"),
+        ("dem", f"GPKG:{src}:dem"),
+    ]
+
+
+MIXED = {
+    "layers": [
+        {"name": "bbox", "kind": "vector", "key": "c/1.fgb", "format": "flatgeobuf", "feature_count": 1},
+        {"name": "multi-file", "kind": "raster", "key": "c/3.tif", "format": "cog"},
+    ]
+}
+
+
+def test_a_geopackage_with_raster_layers_gets_one_map_with_titiler(monkeypatch):
+    from core.config import settings
+    from services.formats import plan_for_format
+
+    monkeypatch.setattr(settings, "TITILER_BASE_URL", "/titiler")
+    svc = VisualizationService(FakeSession(), Storage())
+    row = _row(layers=MIXED, file_key="c/1.fgb")
+    native = SimpleNamespace(file_id=row.native_file_id, file_key="u/multi-file.gpkg", file_format="gpkg")
+    plan = plan_for_format("gpkg", "u/multi-file.gpkg")
+    extra = asyncio.run(svc._presign(row))
+    body = svc._payload(native, plan, row, extra)
+    assert body["viewer"] == "vector_map"
+    assert body["titiler_url"] == "/titiler/cog"
+    assert [(l["name"], l["kind"]) for l in body["layers"]] == [("bbox", "vector"), ("multi-file", "raster")]
+
+
+def test_raster_only_geopackages_with_several_tables_are_layered_too():
+    two_rasters = {"layers": [{"name": "dem", "key": "a.tif", "format": "cog"}, {"name": "rain", "key": "b.tif", "format": "cog"}]}
+    assert VisualizationService._is_layered(_row(layers=two_rasters, format="cog"))
+    one_raster = {"layers": [], "rasters_not_shown": 1}
+    assert not VisualizationService._is_layered(_row(layers=one_raster, format="cog"))
+    assert not VisualizationService._is_layered(_row(layers=None))

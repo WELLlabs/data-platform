@@ -429,6 +429,35 @@ def convert_vector_layer(
     return out, fmt, count
 
 
+def geopackage_raster_tables(src: Path, timeout: int) -> list[tuple[str, str]]:
+    """Raster tables of a GeoPackage as (table name, GDAL dataset name).
+
+    A GeoPackage is an SQLite file; its ``gpkg_contents`` table lists every
+    layer with its type ("features", "tiles" or "2d-gridded-coverage"), so
+    the raster tables are read from there in the file's own order. Falls
+    back to GDAL's subdataset list when the table cannot be read.
+    """
+    import sqlite3
+
+    try:
+        con = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "SELECT table_name FROM gpkg_contents "
+                "WHERE data_type IN ('tiles', '2d-gridded-coverage') ORDER BY rowid"
+            ).fetchall()
+        finally:
+            con.close()
+        names = [str(r[0]) for r in rows if r and r[0]]
+        return [(name, f"GPKG:{src}:{name}") for name in names]
+    except Exception as exc:
+        logger.info("Could not read gpkg_contents of %s: %s", src.name, exc)
+    found = raster_tables(src, timeout)
+    if found == [str(src)]:
+        return [(src.stem, str(src))]
+    return [(name.rsplit(":", 1)[-1], name) for name in found]
+
+
 def raster_tables(src: Path, timeout: int) -> list[str]:
     """GDAL names of the raster tables in a GeoPackage, first one first.
 

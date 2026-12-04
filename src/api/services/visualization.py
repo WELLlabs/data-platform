@@ -296,9 +296,11 @@ class VisualizationService:
                 url = None
             else:
                 url = (await self._presign_key(layer["key"], fmt)).get("download_url")
+            kind = layer.get("kind") or ("raster" if fmt == "cog" else "vector")
             layers.append(
                 {
                     "name": layer.get("name") or "Layer",
+                    "kind": kind,
                     "format": fmt,
                     "feature_count": layer.get("feature_count"),
                     "geometry_type": layer.get("geometry_type"),
@@ -322,7 +324,11 @@ class VisualizationService:
     ) -> dict[str, Any]:
         status_value = converted.status if converted else STATUS_PROCESSING
         viewer = plan.viewer
-        if converted is not None and converted.format == "cog":
+        layered = self._is_layered(converted)
+        if layered:
+            # Several layers (a GeoPackage) share one map with a layer control.
+            viewer = VIEWER_VECTOR_MAP
+        elif converted is not None and converted.format == "cog":
             viewer = VIEWER_RASTER_MAP
         elif converted is not None and converted.format in {
             "flatgeobuf",
@@ -342,6 +348,9 @@ class VisualizationService:
             body.update(extra)
         if status_value == STATUS_AVAILABLE and converted is not None:
             titiler = (settings.TITILER_BASE_URL or "").rstrip("/")
+            if layered and titiler:
+                # Raster layers in the layer control are drawn through TiTiler.
+                body["titiler_url"] = f"{titiler}/cog"
             if viewer == "raster_map" and titiler:
                 body["titiler_url"] = f"{titiler}/cog"
                 body["bidx"] = 1
@@ -354,6 +363,14 @@ class VisualizationService:
                 body["georef_status"] = converted.georef_status or GEOREF_OK
                 body["georef_note"] = converted.georef_note or ""
         return body
+
+    @staticmethod
+    def _is_layered(converted: Optional[ConvertedFile]) -> bool:
+        info = getattr(converted, "layers", None) if converted is not None else None
+        if not isinstance(info, dict):
+            return False
+        layers = [l for l in info.get("layers") or [] if isinstance(l, dict)]
+        return len(layers) > 1 or any(l.get("kind") == "vector" for l in layers)
 
     def _is_stale(self, converted: ConvertedFile) -> bool:
         if converted.status != STATUS_PROCESSING:
